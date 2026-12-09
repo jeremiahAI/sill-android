@@ -197,3 +197,46 @@ object AwayCopy {
     /** How long the stream's line stays after the report clears, so a quick flip back does not flicker (ms). */
     const val LINGER_MS = 2_000L
 }
+
+/** Device-wide transport choice. Times are wall-clock milliseconds so route memory survives restarts. */
+object ConnectionMode {
+    const val PREF = "connectionMode"
+    const val QUIC_TIMEOUT_MS = 1_500
+    const val FIRST_FRAME_MS = 3_000L
+    const val NEXT_CONNECT = "Applies the next time you connect."
+    enum class Mode(val raw: String, val title: String, val helper: String) {
+        AUTO("auto", "Automatic", "Uses QUIC when it can, TCP when it can't"),
+        QUIC("quic", "QUIC", "Recovers faster on weak Wi-Fi and mobile data"),
+        TCP("tcp", "TCP", "Works on networks that block QUIC"),
+    }
+    enum class Transport(val raw: String) { QUIC("quic"), TCP("tcp") }
+    data class Hint(val port: Int?, val route: String, val home: Boolean = route == "lan")
+    data class Memory(val failures: Int = 0, val retryAt: Long = 0, val backoffMs: Long = 0)
+    data class Attempt(val transport: Transport, val afterMs: Long, val timeoutMs: Int)
+    data class Plan(val attempts: List<Attempt>)
+    fun stored(raw: String?): Mode = Mode.entries.firstOrNull { it.raw == raw } ?: Mode.AUTO
+    fun failure(mac: String) = "Couldn’t reach $mac over QUIC. This network may block it."
+    fun unavailable(mac: String, knownSupport: Boolean) = if (knownSupport) "QUIC is turned off on $mac." else "Update Sill on $mac to use QUIC."
+    fun unavailableNote(mac: String, liveGeneration: Int?, knownGeneration: Int?) =
+        if (liveGeneration == null) unavailable(mac, (knownGeneration ?: 0) >= 1) else null
+    /** Bonjour is an in-memory hint for its home route, never for a saved away address. */
+    fun routePort(home: Boolean, bonjour: Int?, signed: Int?): Int? = if (home) bonjour else signed
+
+    /** No hint adds no delay. A due retry gets the normal race; a suppressed retry never opens UDP. */
+    fun plan(mode: Mode, hint: Hint, memory: Memory, now: Long): Plan {
+        val tcp = Attempt(Transport.TCP, 0, 10_000)
+        val quic = Attempt(Transport.QUIC, 0, QUIC_TIMEOUT_MS)
+        if (mode == Mode.TCP) return Plan(listOf(tcp))
+        val offered = hint.port != null && hint.port in 1..65535
+        if (mode == Mode.QUIC) return Plan(if (offered) listOf(quic) else emptyList())
+        if (!offered || (memory.failures >= 2 && now < memory.retryAt)) return Plan(listOf(tcp))
+        return Plan(listOf(quic, tcp.copy(afterMs = if (hint.home) 100 else 250)))
+    }
+    fun failed(memory: Memory, now: Long): Memory {
+        val n = (memory.failures + 1).coerceAtMost(30)
+        if (n < 2) return Memory(failures = n)
+        val delay = if (memory.failures < 2) 600_000L else (memory.backoffMs.coerceAtLeast(600_000L) * 2).coerceAtMost(86_400_000L)
+        return Memory(n, now + delay, delay)
+    }
+    fun succeeded(): Memory = Memory()
+}

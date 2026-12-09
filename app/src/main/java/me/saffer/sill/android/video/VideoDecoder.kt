@@ -53,7 +53,8 @@ class VideoDecoder(private val events: Events) {
     /** Presentation times of keyframes queued and not yet rendered. */
     private val keyframePts = HashSet<Long>()
 
-    private class Pending(val data: ByteArray, val ptsUs: Long, val key: Boolean)
+    private class Pending(val data: ByteArray, val ptsUs: Long, val key: Boolean, val onDecoded: (() -> Unit)?)
+    private val decodedCallbacks = HashMap<Long, () -> Unit>()
 
     @Volatile var decodedFrames = 0L
         private set
@@ -102,7 +103,7 @@ class VideoDecoder(private val events: Events) {
         rebuild()
     }
 
-    fun onFrame(payload: ByteArray, keyframe: Boolean, hostTimestamp: Double) = handler.post {
+    fun onFrame(payload: ByteArray, keyframe: Boolean, hostTimestamp: Double, onDecoded: (() -> Unit)? = null) = handler.post {
         val ps = sets ?: return@post
         if (codec == null) return@post
         if (needKeyframe && !keyframe) return@post
@@ -118,7 +119,7 @@ class VideoDecoder(private val events: Events) {
         }
         val pts = nextPts(hostTimestamp)
         if (keyframe) { keyframePts.add(pts); if (keyframePts.size > 16) keyframePts.clear() }
-        pending.add(Pending(annexB, pts, keyframe))
+        pending.add(Pending(annexB, pts, keyframe, onDecoded))
         feed()
     }
 
@@ -194,6 +195,7 @@ class VideoDecoder(private val events: Events) {
         freeInputs.clear()
         pending.clear()
         keyframePts.clear()
+        decodedCallbacks.clear()
         needKeyframe = true
     }
 
@@ -289,6 +291,7 @@ class VideoDecoder(private val events: Events) {
             runCatching { codec.releaseOutputBuffer(index, true) }
             noteOutput(info.presentationTimeUs)
             decodedFrames++
+            decodedCallbacks.remove(info.presentationTimeUs)?.invoke()
             shownSinceConfig = true
             if (keyframePts.remove(info.presentationTimeUs)) events.onKeyframeShown()
             events.onFrameRendered()
@@ -324,6 +327,7 @@ class VideoDecoder(private val events: Events) {
                 buf.put(f.data)
                 queuedAt[f.ptsUs] = System.nanoTime()
                 c.queueInputBuffer(index, 0, f.data.size, f.ptsUs, if (f.key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+                f.onDecoded?.let { decodedCallbacks[f.ptsUs] = it }
             } catch (e: Exception) {
                 Log.w(TAG, "queueInputBuffer: ${e.message}")
             }

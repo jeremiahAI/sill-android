@@ -7,3 +7,8 @@
 -keep class com.google.mlkit.common.internal.CommonComponentRegistrar { <init>(); }
 -keep class com.google.mlkit.vision.common.internal.VisionCommonRegistrar { <init>(); }
 -keep class com.google.mlkit.vision.codescanner.internal.** { *; }
+
+# JNI exports and the Keystore callback invoked by name on attached Rust worker threads.
+-keep class me.saffer.sill.android.net.QuicNative { *; }
+-keep class me.saffer.sill.android.net.QuicSigner { *; }
+-keep class me.saffer.sill.android.net.QuicException { *; }

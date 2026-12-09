@@ -52,6 +52,8 @@ release key, so later releases install over earlier ones.
 
 ## Using it
 
+Settings › Advanced › Connection chooses Automatic, QUIC (with a Mac that offers it), or TCP.
+
 1. Open Sill on the Mac and on the device.
 2. **At home:** the Mac is listed under **On this network**. Tap it, and the Mac shows a 12-digit
    code: scan it or type it. From then on the Mac's row reads **Wi-Fi** and a tap connects.

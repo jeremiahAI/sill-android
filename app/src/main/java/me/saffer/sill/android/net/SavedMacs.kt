@@ -4,6 +4,8 @@ import android.content.Context
 import me.saffer.sill.android.crypto.Base64Url
 import me.saffer.sill.android.crypto.MacId
 import me.saffer.sill.android.protocol.MacAddress
+import me.saffer.sill.android.protocol.ConnectionMode
+import me.saffer.sill.android.protocol.optIntOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -27,6 +29,10 @@ data class SavedMac(
     val pairedAt: Double,
     val lastConnectedAt: Double?,
     val revoked: Boolean = false,
+    val quicPort: Int? = null,
+    val quicMemory: Map<String, ConnectionMode.Memory> = emptyMap(),
+    /** Remembers an offer even after the Mac turns it off, for the settings note. */
+    val quicGeneration: Int? = null,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("macID", macID)
@@ -43,6 +49,12 @@ data class SavedMac(
         .put("pairedAt", pairedAt)
         .put("lastConnectedAt", lastConnectedAt)
         .put("revoked", revoked)
+        .put("quicPort", quicPort)
+        .put("quicGeneration", quicGeneration)
+        .put("quicMemory", JSONObject().also { o ->
+            quicMemory.toSortedMap().forEach { (route, m) -> o.put(route, JSONObject()
+                .put("failures", m.failures).put("retryAt", m.retryAt).put("backoffMs", m.backoffMs)) }
+        })
 
     override fun equals(other: Any?) = other is SavedMac && other.toJson().toString() == toJson().toString()
     override fun hashCode() = macID.hashCode()
@@ -70,6 +82,16 @@ data class SavedMac(
                 pairedAt = o.optDouble("pairedAt", 0.0),
                 lastConnectedAt = o.optDouble("lastConnectedAt").takeIf { it.isFinite() && it > 0 },
                 revoked = o.optBoolean("revoked"),
+                quicPort = o.optIntOrNull("quicPort")?.takeIf { it in 1..65535 },
+                quicGeneration = o.optIntOrNull("quicGeneration"),
+                quicMemory = o.optJSONObject("quicMemory")?.let { memory ->
+                    listOf("lan", "vpn", "internet").mapNotNull { route ->
+                        memory.optJSONObject(route)?.let { m -> route to ConnectionMode.Memory(
+                            m.optInt("failures").coerceIn(0, 30), m.optLong("retryAt").coerceAtLeast(0),
+                            m.optLong("backoffMs").coerceIn(0, 86_400_000),
+                        ) }
+                    }.toMap()
+                } ?: emptyMap(),
             )
         }.getOrNull()
     }

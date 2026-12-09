@@ -182,7 +182,7 @@ fun SettingsPanel(client: SillClient, modifier: Modifier, onDone: () -> Unit, on
         Text(
             listOfNotNull(
                 running?.let { "${it.width}×${it.height}" }, running?.let { "${it.fps} fps" }, running?.let { "${it.mbps} Mbps" },
-                client.route, client.stats?.rttMs?.takeIf { it >= 0 }?.let { "$it ms" },
+                client.route, client.transport, client.stats?.rttMs?.takeIf { it >= 0 }?.let { "$it ms" },
             ).joinToString(" · ").ifEmpty { "Connected" },
             fontSize = 13.sp, color = SillColors.secondaryText,
         )
@@ -348,6 +348,17 @@ fun SettingsPanel(client: SillClient, modifier: Modifier, onDone: () -> Unit, on
             Note("The keyboard comes up by itself when you click a text field on ${client.macName}, and goes away when you click elsewhere. Needs Sill for Mac with text focus; some apps don’t say where their text fields are.")
             Toggle("Fit Window Above Keyboard", client.fitAboveKeyboard) { client.changeFitAboveKeyboard(it) }
             Note("Held sideways with the keyboard up, ${client.macName}’s window fits the room above it, so text keeps its size.")
+            Group("Advanced")
+            val modes = me.saffer.sill.android.protocol.ConnectionMode.Mode.entries
+            SettingsGroup {
+                SettingSegments("Connection", modes.map { it.title }, modes.indexOf(client.connectionMode)) {
+                    client.changeConnectionMode(modes[it])
+                }
+            }
+            Note(client.connectionMode.helper)
+            Note(me.saffer.sill.android.protocol.ConnectionMode.NEXT_CONNECT)
+            me.saffer.sill.android.protocol.ConnectionMode.unavailableNote(client.macName, client.hostQuic,
+                client.currentMac?.quicGeneration)?.let { Note(it) }
             Group("Diagnostics")
             Toggle("Show Stream Stats", client.showHud) { client.setHud(it) }
             Note("Sill ${me.saffer.sill.android.BuildConfig.VERSION_NAME} (${me.saffer.sill.android.BuildConfig.VERSION_CODE})")

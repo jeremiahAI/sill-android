@@ -96,6 +96,10 @@ class MainActivity : ComponentActivity() {
         intent.data?.takeIf { it.scheme == "sill" }?.let { pendingLink = it.toString() }
         if (!BuildConfig.DEBUG) return
         // DEBUG only: drive pairing and connecting from adb (the iOS harness's -SillPairURL and -SillConnect).
+        intent.getStringExtra("connectionMode")?.takeIf { it in listOf("auto", "quic", "tcp") }?.let {
+            client.changeConnectionMode(me.saffer.sill.android.protocol.ConnectionMode.stored(it))
+        }
+        if (intent.hasExtra("quicPort")) client.debugQuic(intent.getIntExtra("quicPort", 0), intent.getStringExtra("pairAddress"))
         if (intent.getBooleanExtra("forget", false)) client.savedMacs.forEach { client.forget(it) }
         intent.getStringExtra("pairUrl")?.let { Log.i("Sill", "debug: pairing by link"); client.pairWithLink(it, intent.getStringExtra("pairAddress")) }
         val code = intent.getStringExtra("pairCode")

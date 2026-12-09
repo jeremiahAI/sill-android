@@ -91,11 +91,14 @@ object Tls {
     const val SERVER_NAME = "sill"
     const val DIAL_TIMEOUT_MS = 10_000
 
-    fun dial(host: String, port: Int, alpn: String, pin: ByteArray?, timeoutMs: Int = DIAL_TIMEOUT_MS): TlsConnection {
+    fun dial(host: String, port: Int, alpn: String, pin: ByteArray?, timeoutMs: Int = DIAL_TIMEOUT_MS,
+        cancellation: me.saffer.sill.android.net.DialCancellation? = null): TlsConnection {
         val identity = DeviceIdentity.get()
         val trust = PinTrust(pin)
         val raw = Socket()
+        val detach = cancellation?.register { raw.close() }
         try {
+            cancellation?.check()
             raw.tcpNoDelay = true
             raw.keepAlive = true
             runCatching { raw.trafficClass = 0x88 }      // DSCP AF41, interactive video
@@ -134,6 +137,7 @@ object Tls {
             }
             s.soTimeout = 0
             val fp = trust.peer ?: throw DialException(DialException.Reason.NOT_SILL, "The Mac sent no P-256 key.")
+            cancellation?.check()
             return TlsConnection(s, fp, host, port)
         } catch (e: DialException) {
             runCatching { raw.close() }
@@ -141,7 +145,7 @@ object Tls {
         } catch (e: Exception) {
             runCatching { raw.close() }
             throw DialException(DialException.Reason.NETWORK, e.message ?: e.toString(), e)
-        }
+        } finally { detach?.invoke() }
     }
 
     /** Pins the Mac's key: the whole of trust. Nothing else about its certificate is looked at. */

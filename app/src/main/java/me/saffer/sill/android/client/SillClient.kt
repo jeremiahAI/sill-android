@@ -24,7 +24,12 @@ import me.saffer.sill.android.crypto.SafeText
 import me.saffer.sill.android.crypto.Tls
 import me.saffer.sill.android.crypto.DialException
 import me.saffer.sill.android.net.DialOrder
-import me.saffer.sill.android.net.Dialer
+import me.saffer.sill.android.net.DialCancellation
+import me.saffer.sill.android.net.DialRoute
+import me.saffer.sill.android.net.TransportDialer
+import me.saffer.sill.android.net.TcpFallback
+import me.saffer.sill.android.protocol.ConnectionMode
+import me.saffer.sill.android.protocol.QuicChannels
 import me.saffer.sill.android.net.Endpoint
 import me.saffer.sill.android.net.LinkStats
 import me.saffer.sill.android.net.PairOutcome
@@ -149,8 +154,41 @@ class SillClient(private val app: Context) : Session.Listener, VideoDecoder.Even
     var menuRevision by mutableIntStateOf(0); private set
     var hasMenus by mutableStateOf(false); private set
 
+    var transport by mutableStateOf<String?>(null); private set
+    var hostQuic by mutableStateOf<Int?>(null); private set
+    var quicFailure by mutableStateOf(false); private set
+
     // This device's own settings, never sent.
     private val prefs = app.getSharedPreferences("sill", Context.MODE_PRIVATE)
+    var connectionMode by mutableStateOf(ConnectionMode.stored(prefs.getString(ConnectionMode.PREF, null))); private set
+    fun changeConnectionMode(mode: ConnectionMode.Mode) {
+        connectionMode = mode
+        prefs.edit().putString(ConnectionMode.PREF, mode.raw).apply()
+    }
+    fun useAutomatic() {
+        val mac = currentMac ?: return
+        changeConnectionMode(ConnectionMode.Mode.AUTO)
+        quicFailure = false
+        connect(store.byID(mac.macID) ?: mac, anyKey = openSession)
+    }
+    private var pendingDial: DialCancellation? = null
+    private val forceTcpMac = TcpFallback()
+    // DEBUG only: set before an asynchronous pairing begins; matched against its typed address.
+    private var debugQuicPort: Int? = null
+    private var debugQuicAddress: Endpoint? = null
+    fun debugQuic(port: Int, address: String?) {
+        if (!BuildConfig.DEBUG || port !in 1..65535) return
+        debugQuicPort = port
+        debugQuicAddress = address?.let { Endpoint.parse(it, 7455) }
+    }
+    private fun quicOutcome(macID: String, route: String, success: Boolean) {
+        store.update(macID) { m ->
+            val previous = m.quicMemory[route] ?: ConnectionMode.Memory()
+            m.copy(quicMemory = m.quicMemory + (route to if (success) ConnectionMode.succeeded()
+                else ConnectionMode.failed(previous, System.currentTimeMillis())))
+        }
+        main.post { savedMacs = store.all() }
+    }
     var shakeShowsControls by mutableStateOf(prefs.getBoolean("shakeToShowControls", true)); private set
     fun changeShakeShowsControls(on: Boolean) { noteAction(); shakeShowsControls = on; prefs.edit().putBoolean("shakeToShowControls", on).apply() }
     var gesturesEnabled by mutableStateOf(prefs.getBoolean("trackpadGestures", true)); private set
@@ -361,6 +399,11 @@ class SillClient(private val app: Context) : Session.Listener, VideoDecoder.Even
         if (!reconnecting && currentMac?.macID == mac.macID && (p is Phase.Streaming || p is Phase.Connecting)) return
         // A live session replaced (a pairing link confirmed while streaming): nothing of it carries over.
         session?.let { it.close("another connection"); session = null; endSessionState() }
+        pendingDial?.cancel()
+        val dial = DialCancellation().also { pendingDial = it }
+        val mode = connectionMode
+        if (!reconnecting) forceTcpMac.clear()
+        quicFailure = false
         val gen = ++generation
         currentMac = mac
         macName = mac.name
@@ -379,21 +422,44 @@ class SillClient(private val app: Context) : Session.Listener, VideoDecoder.Even
         if (!foreground) main.post { onBackground() }
         val endpoints = (listOfNotNull(if (anyKey) null else homeOf(mac)?.endpoint) + DialOrder.endpoints(mac)).distinctBy { it.key }
         if (endpoints.isEmpty()) {
+            dial.cancel(); pendingDial = null
             phase = Phase.Idle; status = "No address is saved for ${mac.name}. Pair it again."
             return
         }
+        val home = if (anyKey) null else homeOf(mac)
+        val freshMac = store.byID(mac.macID) ?: mac
+        currentMac = freshMac
+        val routes = endpoints.map { endpoint ->
+            val atHome = home?.endpoint == endpoint
+            val kind = if (atHome) "lan" else freshMac.addresses.firstOrNull { it.host == endpoint.host }?.kind
+                ?.takeIf { it in listOf("lan", "vpn", "internet") }
+                ?: if (Endpoint.isTailscale(endpoint.host)) "vpn" else "internet"
+            val debugPort = debugQuicPort?.takeIf { BuildConfig.DEBUG &&
+                (debugQuicAddress?.host == endpoint.host || debugQuicAddress == null && savedMacs.firstOrNull()?.macID == mac.macID) }
+            DialRoute(endpoint, kind, debugPort ?: ConnectionMode.routePort(atHome, home?.quicPort, freshMac.quicPort), atHome)
+        }
+        val dialMode = forceTcpMac.consume(mac.macID, reconnecting, mode)
         Thread({
             try {
-                val conn = Dialer.dial(endpoints, Tls.SESSION_ALPN, pin)
+                val ready = TransportDialer.dial(routes, dialMode, pin, freshMac.quicMemory, dial) { route, success ->
+                    // A QUIC handshake alone isn't a usable video path. Clear its failures on
+                    // the first decoded frame; a three-second black session must retain backoff.
+                    if (!success) quicOutcome(mac.macID, route, success = false)
+                }
+                val conn = ready.link
                 val hello = Payloads.hello(
                     BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE.toString(), deviceLabel,
                     audio = sound?.codecs?.takeIf { it.isNotEmpty() }, offConsoleView = LockedMac.VIEW_GENERATION,
                     textFocus = TextFocus.GENERATION,
+                    quic = QuicChannels.GENERATION.takeIf { conn.isQuic },
                 )
-                val s = Session(conn, deviceLabel, hello, this, soundStats = { sound?.takeSecond() })
+                val s = Session(conn, deviceLabel, hello, this, dialStartedAt = ready.startedAt, routeKind = ready.route,
+                    connectionMode = mode, soundStats = { sound?.takeSecond() })
                 main.post {
                     if (gen != generation) { s.close("superseded"); return@post }
                     session = s
+                    pendingDial = null
+                    transport = s.transport
                     if (anyKey && openKey == null) openKey = conn.macFingerprint
                     route = routeWord(conn.host)
                     // Away (a VPN or the internet) until the Mac says: the sound's jitter allowance (AudioOutput).
@@ -407,7 +473,15 @@ class SillClient(private val app: Context) : Session.Listener, VideoDecoder.Even
             } catch (e: Exception) {
                 val msg = (e as? DialException)?.message ?: e.message ?: e.toString()
                 val reason = (e as? DialException)?.reason
-                main.post { if (gen == generation) dialFailed(mac, msg, reason) }
+                main.post {
+                    if (gen == generation) {
+                        pendingDial = null
+                        if (mode == ConnectionMode.Mode.QUIC && reason != DialException.Reason.WRONG_MAC) {
+                            endReconnect(); quicFailure = true; phase = Phase.Idle
+                            status = ConnectionMode.failure(mac.name)
+                        } else dialFailed(mac, msg, reason)
+                    }
+                }
             }
         }, "sill-connect").start()
     }
@@ -451,10 +525,12 @@ class SillClient(private val app: Context) : Session.Listener, VideoDecoder.Even
     private fun deviceWord(): String = if (app.resources.configuration.smallestScreenWidthDp >= 600) "tablet" else "phone"
 
     fun disconnect() {
+        quicFailure = false
         noteAction()
         keepPicture()
         userClosed = true
         generation++
+        pendingDial?.cancel(); pendingDial = null
         resumeMac = null
         endReconnect()
         session?.close("disconnected by the user")
@@ -473,6 +549,7 @@ class SillClient(private val app: Context) : Session.Listener, VideoDecoder.Even
             resumeMac = mac
             userClosed = true
             generation++
+            pendingDial?.cancel(); pendingDial = null
             endReconnect()          // the return starts one afresh (onForeground)
             session?.close("in the background")
             session = null
@@ -575,6 +652,8 @@ class SillClient(private val app: Context) : Session.Listener, VideoDecoder.Even
         lastViewportJson = null
         unsupportedSize = null
         route = null
+        transport = null
+        hostQuic = null
         hostClipboard = 0; hostKeyRepeat = 0
         lockWhy = null; offConsoleView = false; setShade(null)
         macTextFocus = null
@@ -587,18 +666,35 @@ class SillClient(private val app: Context) : Session.Listener, VideoDecoder.Even
     // MARK: Session.Listener
 
     override fun onMessage(session: Session, msg: Message) {
+        if (session !== this.session) return
         when (msg.kind) {
             Kind.FRAME -> {
                 session.noteFrame(msg.timestamp)
-                decoder.onFrame(msg.payload, msg.isKeyframe, msg.timestamp)
+                decoder.onFrame(msg.payload, msg.isKeyframe, msg.timestamp, onDecoded = if (session.hasDecodedFrame && !msg.isKeyframe) null else {
+                    {
+                        val first = session.noteDecodedFrame()
+                        main.post {
+                            if (this.session === session) {
+                                if (first && session.conn.isQuic) currentMac?.let { quicOutcome(it.macID, session.routeKind, success = true) }
+                                if (msg.isKeyframe) {
+                                    session.windowVideoOrder.keyframe(msg.timestamp)
+                                    setShade(session.windowVideoOrder.afterFrame(lockShade))
+                                }
+                            }
+                        }
+                    }
+                })
                 sound?.onVideoFrame(msg.timestamp)
-                // The first keyframe after a locked Mac's unlock: its picture is back, the cover goes.
-                if (msg.isKeyframe && lockShade == LockedMac.Shade.Unlocking) {
-                    main.post { if (session === this.session) setShade(LockedMac.shadeAfterFrame(lockShade, keyframe = true)) }
-                }
             }
             Kind.AUDIO -> if (session === this.session) sound?.onMessage(msg.payload, msg.timestamp)
-            Kind.PARAMETER_SETS -> ParameterSets.parse(msg.payload)?.let { params = it; decoder.onParameterSets(it) }
+            Kind.PARAMETER_SETS -> ParameterSets.parse(msg.payload)?.let {
+                session.noteParameters(msg.timestamp)
+                params = it; decoder.onParameterSets(it)
+            }
+            Kind.WINDOW_LIST -> WindowList.parse(msg.payload)?.let {
+                session.noteWindowList(it, msg.timestamp)
+                main.post { if (session === this.session) windowList(session, it, msg.timestamp) }
+            }
             Kind.THUMBNAIL -> Blobs.thumbnail(msg.payload)?.let { t ->
                 val bmp = BitmapFactory.decodeByteArray(t.jpeg, 0, t.jpeg.size)?.asImageBitmap() ?: return
                 main.post { if (session === this.session) thumbnails[t.windowID] = bmp }
@@ -630,6 +726,16 @@ class SillClient(private val app: Context) : Session.Listener, VideoDecoder.Even
             endSessionState()
             if (userClosed || mac == null) return@post
             val g = goodbye
+            val quicPathFailed = session.conn.isQuic && (why == Session.NO_QUIC_FRAME || why?.startsWith("connection silent") == true)
+            if (quicPathFailed) {
+                quicOutcome(mac.macID, session.routeKind, success = false)
+                if (session.connectionMode == ConnectionMode.Mode.QUIC) {
+                    endReconnect(); phase = Phase.Idle; quicFailure = true
+                    status = ConnectionMode.failure(mac.name)
+                    return@post
+                }
+                forceTcpMac.force(mac.macID)
+            }
             val name = mac.name
             val (words, reconnect) = goodbyePolicy(g, name, atHome = homeOf(mac) != null)
             Log.i(TAG, "session ended (${why ?: "closed"}), goodbye=${g?.reason}, reconnect=$reconnect")
@@ -681,7 +787,6 @@ class SillClient(private val app: Context) : Session.Listener, VideoDecoder.Even
 
     private fun handleOnMain(session: Session, msg: Message) {
         when (msg.kind) {
-            Kind.WINDOW_LIST -> WindowList.parse(msg.payload)?.let { windowList(session, it) }
             Kind.APP_LIST -> apps = parseAppList(msg.payload)
             Kind.HOST_SETTINGS -> HostSettingsState.parse(msg.payload)?.let { settingsState(it) }
             Kind.MAC_INFO -> SignedMacInfo.parse(msg.payload)?.let { macInfo(session, it) }
@@ -701,11 +806,12 @@ class SillClient(private val app: Context) : Session.Listener, VideoDecoder.Even
         }
     }
 
-    private fun windowList(session: Session, list: WindowList) {
+    private fun windowList(session: Session, list: WindowList, stamp: Double) {
         val first = !sessionReady
         windows = list.windows
         macName = SafeText.label(list.macName, 64).ifEmpty { currentMac?.name ?: "Mac" }
         hostGestures = list.gestures ?: 0
+        hostQuic = list.quic
         hostVersion = list.hostVersion
         hostClipboard = list.clipboard ?: 0
         hostKeyRepeat = list.keyRepeat ?: 0
@@ -714,7 +820,7 @@ class SillClient(private val app: Context) : Session.Listener, VideoDecoder.Even
         if (why != lockWhy || view != offConsoleView) Log.i(TAG, "lock: ${why ?: "unlocked"}${if (view) ", the off-console view" else ""}")
         lockWhy = why
         offConsoleView = view
-        setShade(LockedMac.shade(lockShade, why, view))
+        setShade(session.windowVideoOrder.window(lockShade, list, stamp))
         if (why != null) sound?.stop()
         val ids = list.windows.map { it.id }.toSet()
         thumbnails.keys.retainAll(ids)
@@ -730,7 +836,8 @@ class SillClient(private val app: Context) : Session.Listener, VideoDecoder.Even
             status = null
             endReconnect()
             currentMac?.let { mac ->
-                store.update(mac.macID) { it.copy(lastWorked = Endpoint(session.conn.host, session.conn.port).key, lastConnectedAt = me.saffer.sill.android.protocol.Wire.now()) }
+                store.update(mac.macID) { it.copy(lastWorked = Endpoint(session.conn.host, session.conn.port).key, lastConnectedAt = me.saffer.sill.android.protocol.Wire.now(),
+                    quicGeneration = list.quic ?: it.quicGeneration) }
                 savedMacs = store.all()
             }
             // The menus' subscription, then what this device wants: its viewport.
@@ -761,6 +868,8 @@ class SillClient(private val app: Context) : Session.Listener, VideoDecoder.Even
             }
         }
         previousActive = was
+        // An interruption can arrive on video before control announces the active source.
+        considerKeyframe()
         clipboard?.onWindowList(list) { bytes -> if (this.session === session) session.send(Kind.CLIPBOARD, bytes) }
         reviewIdle()
     }
@@ -809,6 +918,8 @@ class SillClient(private val app: Context) : Session.Listener, VideoDecoder.Even
                 remotePort = if (info.remotePort in 1..65535) info.remotePort else m.remotePort,
                 addresses = if (info.remoteAccess && usable.isNotEmpty()) usable else m.addresses,
                 infoIssuedAt = info.issuedAt,
+                quicPort = info.quicPort,
+                quicGeneration = if (info.quicPort != null) QuicChannels.GENERATION else m.quicGeneration,
             )
         }
         savedMacs = store.all()

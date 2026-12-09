@@ -179,7 +179,7 @@ object Pairer {
  * all.
  */
 object Dialer {
-    fun dial(endpoints: List<Endpoint>, alpn: String, pin: ByteArray?, overallMs: Long = 20_000): me.saffer.sill.android.crypto.TlsConnection {
+    fun dial(endpoints: List<Endpoint>, alpn: String, pin: ByteArray?, overallMs: Long = 20_000, cancellation: DialCancellation? = null): me.saffer.sill.android.crypto.TlsConnection {
         require(endpoints.isNotEmpty())
         val pool = Executors.newCachedThreadPool { r -> Thread(r, "sill-dial").apply { isDaemon = true } }
         val results = LinkedBlockingQueue<Result<me.saffer.sill.android.crypto.TlsConnection>>()
@@ -192,7 +192,13 @@ object Dialer {
         fun start() {
             val e = endpoints[next++]
             pending++
-            pool.execute { results.put(runCatching { Tls.dial(e.host, e.port, alpn, pin) }) }
+            pool.execute {
+                val result = runCatching { Tls.dial(e.host, e.port, alpn, pin, cancellation = cancellation) }
+                synchronized(done) {
+                    if (done.get()) result.getOrNull()?.let { runCatching { it.socket.close() } }
+                    else results.put(result)
+                }
+            }
             nextStart = System.currentTimeMillis() + 1_000
         }
         fun rank(r: DialException.Reason) = when (r) {
@@ -207,6 +213,7 @@ object Dialer {
         try {
             start()
             while (true) {
+                cancellation?.check()
                 val now = System.currentTimeMillis()
                 if (now >= deadline) throw best ?: DialException(DialException.Reason.TIMEOUT, "The Mac didn’t answer.")
                 val wake = if (next < endpoints.size) minOf(nextStart, deadline) else deadline
@@ -217,10 +224,6 @@ object Dialer {
                 }
                 pending--
                 r.onSuccess { conn ->
-                    done.set(true)
-                    // Close whatever else finishes later.
-                    val left = pending
-                    if (left > 0) pool.execute { repeat(left) { results.poll(25, TimeUnit.SECONDS)?.getOrNull()?.socket?.close() } }
                     return conn
                 }
                 val e = r.exceptionOrNull()
@@ -229,6 +232,13 @@ object Dialer {
                 if (next < endpoints.size) start() else if (pending == 0) throw best!!
             }
         } finally {
+            synchronized(done) {
+                done.set(true)
+                while (true) {
+                    val queued = results.poll() ?: break
+                    queued.getOrNull()?.let { runCatching { it.socket.close() } }
+                }
+            }
             pool.shutdown()
         }
     }

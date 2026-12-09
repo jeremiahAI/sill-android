@@ -1,0 +1,23 @@
+[package]
+name = "sillquic"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "sillquic"
+crate-type = ["cdylib"]
+
+[dependencies]
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+ring = "0.17"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "io-util", "sync"] }
+jni = "0.21"
+x509-parser = { version = "0.18", default-features = false }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -6,6 +6,7 @@ plugins {
 android {
     namespace = "me.saffer.sill.android"
     compileSdk = 37
+    ndkVersion = "27.1.12297006"
 
     defaultConfig {
         applicationId = "me.saffer.sill.android"
@@ -34,6 +35,10 @@ android {
     }
 
     buildTypes {
+        debug {
+            // -PsillIdSuffix=.dev installs a test build beside the released app, with its own data.
+            (project.findProperty("sillIdSuffix") as String?)?.let { applicationIdSuffix = it }
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -71,4 +76,35 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20260814")
+}
+
+// A single release Rust library serves debug and release; Gradle's inputs/outputs skip cargo
+// entirely when sources and the three available packaged ABIs are unchanged. No Maven/native plugin needed.
+abstract class BuildQuic : Exec() {
+    @get:OutputDirectory abstract val jniLibs: DirectoryProperty
+}
+val buildQuic by tasks.registering(BuildQuic::class) {
+    val crate = rootProject.layout.projectDirectory.dir("quic")
+    jniLibs.set(layout.buildDirectory.dir("generated/quicJniLibs"))
+    inputs.files(crate.file("Cargo.toml"), crate.file("Cargo.lock"))
+    inputs.dir(crate.dir("src"))
+    inputs.property("ndkVersion", provider { android.ndkVersion })
+    val ndkHome = providers.environmentVariable("ANDROID_NDK_HOME").orElse(
+        androidComponents.sdkComponents.ndkDirectory.map { it.asFile.absolutePath })
+    inputs.property("ndkHome", ndkHome)
+    workingDir(crate)
+    val cargo = System.getenv("CARGO") ?: File(System.getProperty("user.home"), ".cargo/bin/cargo").let { if (it.isFile) it.absolutePath else "cargo" }
+    // armv7-linux-androideabi is not installed (thumbv7neon is a different target).
+    // armeabi-v7a devices use the LinkageError fallback until that target is available.
+    val offline = gradle.startParameter.isOffline
+    doFirst {
+        environment("ANDROID_NDK_HOME", ndkHome.get())
+        commandLine(cargo, "ndk", "-t", "arm64-v8a", "-t", "x86", "-t", "x86_64", "--platform", "29", "-o", jniLibs.get().asFile.absolutePath,
+            *listOfNotNull("build", "--release", "--locked", "--offline".takeIf { offline }).toTypedArray())
+    }
+}
+androidComponents.onVariants { variant ->
+    // Register only as generated: AGP tracks the output and its producing task together.
+    // JNI merging/packaging consumes it; compiling JVM tests does not.
+    variant.sources.jniLibs?.addGeneratedSourceDirectory(buildQuic) { it.jniLibs }
 }

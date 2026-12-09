@@ -2,13 +2,17 @@ package me.saffer.sill.android.net
 
 import android.os.SystemClock
 import android.util.Log
-import me.saffer.sill.android.crypto.TlsConnection
+import me.saffer.sill.android.protocol.QuicChannels
+import me.saffer.sill.android.protocol.ConnectionMode
+import me.saffer.sill.android.protocol.FirstPicture
+import me.saffer.sill.android.protocol.WindowVideoOrder
+import me.saffer.sill.android.protocol.WindowList
+import java.io.InputStream
 import me.saffer.sill.android.protocol.Kind
 import me.saffer.sill.android.protocol.Message
 import me.saffer.sill.android.protocol.MessageReader
 import me.saffer.sill.android.protocol.Payloads
 import me.saffer.sill.android.protocol.Wire
-import java.io.BufferedOutputStream
 import java.io.EOFException
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
@@ -27,10 +31,13 @@ data class LinkStats(val fps: Int, val frameAgeMs: Int, val frameAgeMaxMs: Int, 
  * ends it (a payload's every 256 KB counts, so a slow keyframe is not silence).
  */
 class Session(
-    val conn: TlsConnection,
+    val conn: SessionLink,
     private val deviceLabel: String,
     private val hello: String,
     private val listener: Listener,
+    val dialStartedAt: Long = SystemClock.elapsedRealtime(),
+    val routeKind: String = "internet",
+    val connectionMode: ConnectionMode.Mode = ConnectionMode.Mode.AUTO,
     /** ClientStats' sound fields for the second just ended (SoundPlayer.takeSecond); nil: none played. */
     private val soundStats: () -> Pair<Int, Int>? = { null },
 ) {
@@ -43,6 +50,25 @@ class Session(
     }
 
     private val outbox = LinkedBlockingQueue<ByteArray>()
+    private val inputbox = LinkedBlockingQueue<ByteArray>()
+    private val decodedFirst = AtomicBoolean(false)
+    private val firstPicture = FirstPicture()
+    /** Used on the main thread, per session so a replaced decoder cannot dismiss a new cover. */
+    val windowVideoOrder = WindowVideoOrder()
+    fun noteParameters(stamp: Double) = firstPicture.parameters(stamp, SystemClock.elapsedRealtime())
+    fun noteWindowList(list: WindowList, stamp: Double) = firstPicture.window(list, stamp, SystemClock.elapsedRealtime())
+    fun noteDecodedFrame(): Boolean {
+        if (ended.get() || !decodedFirst.compareAndSet(false, true)) return false
+        firstPicture.decoded()
+        Log.i(TAG, "first frame in ${SystemClock.elapsedRealtime() - dialStartedAt} ms")
+        return true
+    }
+    val hasDecodedFrame get() = decodedFirst.get()
+    val transport get() = if (conn.isQuic) "QUIC" else "TCP"
+    private fun queue(bytes: ByteArray) {
+        val lane = if (conn.isQuic && QuicChannels.toHost(bytes[0].toInt() and 255) == QuicChannels.INPUT) inputbox else outbox
+        lane.put(bytes)
+    }
     private val ended = AtomicBoolean(false)
     private val timer = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "sill-timer").apply { isDaemon = true } }
     private val lock = Object()
@@ -72,19 +98,23 @@ class Session(
 
     fun start() {
         // The hello is the first message on the connection, before anything else (Compatibility.swift).
-        outbox.put(Wire.encodeJson(Kind.HELLO, hello))
+        queue(Wire.encodeJson(Kind.HELLO, hello))
         // The timers first: a reader that meets an end at once shuts the timer down after them.
         timer.scheduleWithFixedDelay({ tick() }, 0, 250, TimeUnit.MILLISECONDS)
         timer.scheduleWithFixedDelay({ closeSecond() }, 1, 1, TimeUnit.SECONDS)
-        Thread({ writeLoop() }, "sill-writer").apply { isDaemon = true }.start()
-        Thread({ readLoop() }, "sill-reader").apply { isDaemon = true; priority = Thread.MAX_PRIORITY }.start()
+        Thread({ writeLoop(outbox, QuicChannels.CONTROL) }, "sill-writer").apply { isDaemon = true }.start()
+        Thread({ readLoop(conn.control, required = true) }, "sill-reader").apply { isDaemon = true; priority = Thread.MAX_PRIORITY }.start()
+        if (conn.isQuic) {
+            Thread({ writeLoop(inputbox, QuicChannels.INPUT) }, "sill-input-writer").apply { isDaemon = true }.start()
+            Thread({ acceptLoop() }, "sill-quic-accept").apply { isDaemon = true }.start()
+        }
     }
 
     fun send(kind: Int, payload: ByteArray = Wire.EMPTY) {
         synchronized(lock) {
             if (ended.get()) return
-            if (kind == Kind.INPUT || kind == Kind.NEXT_DISPLAY) flushMoveLocked()
-            outbox.put(Wire.encode(kind, payload))
+            if (kind == Kind.INPUT || kind == Kind.NEXT_DISPLAY || conn.isQuic && kind == Kind.GESTURE) flushMoveLocked()
+            queue(Wire.encode(kind, payload))
             if (kind == Kind.INPUT) inputsOnSession++
         }
     }
@@ -97,12 +127,12 @@ class Session(
             if (ended.get()) return
             if (!isMove) {
                 flushMoveLocked()
-                outbox.put(Wire.encodeJson(Kind.INPUT, json)); inputsOnSession++
+                queue(Wire.encodeJson(Kind.INPUT, json)); inputsOnSession++
                 return
             }
             val now = SystemClock.uptimeMillis()
             if (pendingMove == null && now - lastMoveAt >= 8) {
-                outbox.put(Wire.encodeJson(Kind.INPUT, json)); inputsOnSession++
+                queue(Wire.encodeJson(Kind.INPUT, json)); inputsOnSession++
                 lastMoveAt = now
                 return
             }
@@ -125,7 +155,7 @@ class Session(
         moveFlush?.cancel(false); moveFlush = null
         val m = pendingMove ?: return
         pendingMove = null
-        outbox.put(Wire.encodeJson(Kind.INPUT, m)); inputsOnSession++
+        queue(Wire.encodeJson(Kind.INPUT, m)); inputsOnSession++
         lastMoveAt = SystemClock.uptimeMillis()
     }
 
@@ -143,22 +173,25 @@ class Session(
             timer.shutdownNow()
         }
         outbox.put(POISON)
-        if (closeSocket) runCatching { conn.socket.close() }
+        inputbox.put(POISON)
+        if (closeSocket) runCatching { conn.close() }
         Log.i(TAG, "session to ${conn.host} ended: ${why ?: "closed"}")
-        listener.onEnded(this, why)
+        val reason = if (conn.isQuic && why?.contains("timed out", ignoreCase = true) == true)
+            "connection silent: QUIC idle timeout" else why
+        listener.onEnded(this, reason)
     }
 
     val isEnded get() = ended.get()
 
-    private fun writeLoop() {
-        val out = BufferedOutputStream(conn.socket.outputStream, 64 * 1024)
+    private fun writeLoop(box: LinkedBlockingQueue<ByteArray>, channel: Int) {
         try {
+            val out = conn.output(channel)
             while (true) {
-                var m = outbox.take()
+                var m = box.take()
                 while (true) {
                     if (m === POISON) { out.flush(); return }
                     out.write(m)
-                    m = outbox.poll() ?: break
+                    m = box.poll() ?: break
                 }
                 out.flush()
             }
@@ -167,8 +200,8 @@ class Session(
         }
     }
 
-    private fun readLoop() {
-        val reader = MessageReader(conn.socket.inputStream) { lastReceivedAt = SystemClock.elapsedRealtime() }
+    private fun readLoop(input: InputStream, required: Boolean) {
+        val reader = MessageReader(input) { lastReceivedAt = SystemClock.elapsedRealtime() }
         try {
             while (!ended.get()) {
                 val m = reader.next()
@@ -185,14 +218,38 @@ class Session(
                 }
             }
         } catch (e: EOFException) {
-            end(null, closeSocket = true)
+            if (required) end(null, closeSocket = true)
         } catch (e: Exception) {
             end(if (ended.get()) null else "read failed: ${e.message}", closeSocket = true)
         }
     }
 
+    private fun acceptLoop() {
+        try {
+            while (!ended.get()) {
+                val stream = conn.accept()
+                Thread({
+                    try {
+                        // Consume exactly one channel byte. Be liberal: route every message by kind.
+                        if (stream.channel < 0) return@Thread
+                        lastReceivedAt = SystemClock.elapsedRealtime()
+                        readLoop(stream.input, required = false)
+                    } catch (e: Exception) {
+                        if (!ended.get()) end("read failed: ${e.message}", closeSocket = true)
+                    } finally { stream.release() }
+                }, "sill-quic-reader").apply { isDaemon = true; priority = Thread.MAX_PRIORITY }.start()
+            }
+        } catch (e: Exception) {
+            if (!ended.get()) end("QUIC connection ended: ${e.message}", closeSocket = true)
+        }
+    }
+
     private fun tick() {
         if (ended.get()) return
+        if (conn.isQuic && !decodedFirst.get() && firstPicture.expired(SystemClock.elapsedRealtime())) {
+            end(NO_QUIC_FRAME, closeSocket = true)
+            return
+        }
         send(Kind.PING, Payloads.ping(monotonic()))
         val limit = maxOf(6_000L, 4L * worstRecentRttMs)
         val silent = SystemClock.elapsedRealtime() - lastReceivedAt
@@ -227,6 +284,7 @@ class Session(
     }
 
     companion object {
+        const val NO_QUIC_FRAME = "QUIC: no video frame completed in 3 s"
         private const val TAG = "Sill"
         private val POISON = ByteArray(0)
         fun monotonic(): Double = SystemClock.elapsedRealtimeNanos() / 1e9

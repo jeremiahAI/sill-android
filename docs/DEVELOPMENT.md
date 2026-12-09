@@ -39,6 +39,43 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ./gradlew assembleRelease               # minified; signed with the debug key unless SILL_KEYSTORE_FILE is set (see README)
 ```
 
+The generation 1 QUIC library lives in `quic/` (quinn 0.11 + rustls/ring, Apache-2.0/MIT).
+Install Rust, `cargo install cargo-ndk --version 4.1.2 --locked`,
+`rustup target add aarch64-linux-android i686-linux-android x86_64-linux-android`, and
+`sdkmanager "ndk;27.1.12297006"`. Once online, run `cargo fetch --locked --manifest-path quic/Cargo.toml`.
+The variant JNI source API attaches `buildQuic` to native merging/packaging (JVM unit tests do not build Rust):
+`cargo ndk -t arm64-v8a -t x86 -t x86_64 --platform 29
+-o app/build/generated/quicJniLibs build --release --locked` from `quic/`
+(the output path is absolute). Source/manifest/lockfile/NDK inputs and the JNI output directory let
+Gradle skip it when up to date. No Maven dependencies were added. Release uses size optimisation,
+LTO, stripped symbols and abort-on-panic; the same library is packaged in debug and R8 release.
+`--offline` is added only when Gradle is offline. `CARGO` can override the cargo executable;
+`ANDROID_NDK_HOME` overrides the NDK, otherwise AGP resolves `ndkVersion` from the Android SDK.
+The existing APK ships four ABIs. QUIC builds the three with installed cargo-ndk Rust targets;
+`armv7-linux-androideabi` is missing (`thumbv7neon-linux-androideabi` is different), so
+`armeabi-v7a` uses TCP in Automatic. A missing native library disables QUIC for
+that dial: Automatic continues on TCP, while QUIC mode shows its connection failure message.
+
+Bonjour’s `q` stays in memory on the home route; only verified signed kind 18 updates the saved
+UDP port. The first-picture watchdog starts at this session’s parameter sets, never at connect
+or an active window list alone, and pauses while the host reports locked/idle. Independent
+control/video arrival order is handled by the per-session picture policy and host timestamps;
+a rendered unlock keyframe can arrive before its window list.
+
+`net/SessionLink.kt` adapts TCP's existing socket unchanged or QUIC's control/input streams.
+The JNI surface in `net/QuicNative.kt` allocates a cancellable connection handle, connects with
+an SPKI pin and a Keystore signing callback, opens control/input, accepts host streams, reads
+bytes, writes all bytes, returns basic stats, releases streams and closes. Its blocking methods
+run on the app's dial/reader/writer threads; Rust has two Tokio workers. Each host stream reader
+consumes one channel byte then uses the existing MessageReader, accepting all kinds on every
+stream. The control stream or connection ending ends the session; a host uni FIN releases that
+stream. Any received bytes count for liveness. Pairing always uses TCP. Route failures are persisted per
+Mac (`lan`, `vpn`, `internet`); a decoded first frame clears them, while a handshake without a
+usable picture retains them. A QUIC path that produces no decoded frame in three seconds, or
+goes silent, counts a failure and Automatic's reconnect uses TCP. Explicit QUIC never falls back.
+An old host and a host that has never advertised QUIC while switched off send the same absent
+fields; the "turned off" note uses a previously observed generation to distinguish them.
+
 Android 10 (API 29) or later: TLS 1.3 and ALPN on `SSLSocket` are what the Mac's doors require.
 
 ## How it maps to the iOS app
@@ -99,7 +136,20 @@ adb shell am start -n me.saffer.sill.android/.MainActivity --es pairAddress 127.
 ```
 
 DEBUG-only extras: `pairUrl` (a `sill://pair` link, no confirmation), `pairAddress` with `pairCode`,
-`connect` (the first saved Mac), `forget`, `hud`, and for the home door `serviceType`
+`connect` (the first saved Mac), `forget`, `hud`, `connectionMode` (`auto|quic|tcp`, writes
+Settings › Advanced › Connection), `quicPort` (Int, overrides the UDP offer for the first saved
+Mac, or the host in `pairAddress`, including the session after asynchronous pairing), and for
+the home door `serviceType`
 (`_silltest._tcp`), `homeOverride` (`127.0.0.1:PORT`, what the browser lists is reached there),
 `tapHome` and `homeCode`. `SILL_TEST_MENU_PID` (with `Scripts/menufixture.swift`) and
 `SILL_TEST_POINTER_PATH` exercise the menus and the Mac's pointer as on iOS.
+
+QUIC tests need a directly reachable UDP host; `adb reverse` forwards TCP only. For example,
+use `--es connectionMode quic --ei quicPort 47461 --es pairAddress HOST:TCPPORT` with the pairing
+extras above, or `--es connectionMode auto --ei quicPort 47461 --ez connect true` for a saved Mac.
+A fresh signed kind 18 without `quicPort` clears the saved hint; the debug override remains for
+this process. The `Sill` log has one `transport: quic|tcp ready in … ms (race: …)` line per
+successful dial and `first frame in … ms` once per session, timed from dial start to decoded
+output. Native RTT/UDP byte/loss counters are available through `Session.conn.stats()`; they add
+no periodic log output. Actual stream interoperability, Keystore signing, path loss/silence,
+NSD and the settings layout must be checked on a device against the matching Mac host.

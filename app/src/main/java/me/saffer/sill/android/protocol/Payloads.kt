@@ -107,11 +107,13 @@ object Payloads {
     fun hello(
         appVersion: String, build: String, device: String, audio: List<String>? = null, offConsoleView: Int? = null,
         textFocus: Int? = null,
+        quic: Int? = null,
     ): String {
         val o = JSONObject().put("appVersion", appVersion).put("build", build).put("protocol", 1).put("device", device)
         audio?.let { o.put("audio", JSONArray(it)) }
         offConsoleView?.let { o.put("offConsoleView", it) }
         textFocus?.let { o.put("textFocus", it) }
+        quic?.let { o.put("quic", it) }
         return o.toString()
     }
 
@@ -182,6 +184,7 @@ data class WindowList(
     val desktopDisplay: Int? = null,
     val desktopDisplayNames: List<String>? = null,
     val desktopVirtual: Int? = null,
+    val quic: Int? = null,
 ) {
     companion object {
         fun parse(bytes: ByteArray): WindowList? = runCatching {
@@ -210,6 +213,7 @@ data class WindowList(
                     (0 until names.length()).map { names.getString(it) }
                 },
                 desktopVirtual = o.optIntOrNull("desktopVirtual"),
+                quic = o.optIntOrNull("quic"),
             )
         }.getOrNull()
     }
@@ -465,6 +469,7 @@ data class MacAddress(val host: String, val port: Int?, val kind: String, val vi
 data class MacInfo(
     val macID: String, val name: String, val issuedAt: Double, val remoteAccess: Boolean, val remotePort: Int,
     val internet: Boolean, val addresses: List<MacAddress>,
+    val quicPort: Int? = null,
 ) {
     companion object {
         fun parse(bytes: ByteArray): MacInfo? = runCatching {
@@ -477,6 +482,7 @@ data class MacInfo(
             MacInfo(
                 o.getString("macID"), o.optString("name", "Mac"), o.optDouble("issuedAt", 0.0), o.optBoolean("remoteAccess"),
                 o.optInt("remotePort", 7455), o.optBoolean("internet"), addresses,
+                o.optIntOrNull("quicPort")?.takeIf { it in 1..65535 },
             )
         }.getOrNull()
     }

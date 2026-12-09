@@ -18,7 +18,7 @@ import java.util.ArrayDeque
  * same for as long as the name stays listed, a rebuilt browser included; a new value is the Mac
  * listed afresh, which the automatic reconnect dials at once (DiscoveryPolicy.redialRow).
  */
-data class HomeMac(val serviceName: String, val host: String, val port: Int, val door: Door, val tag: String?, val since: Double = 0.0) {
+data class HomeMac(val serviceName: String, val host: String, val port: Int, val door: Door, val tag: String?, val since: Double = 0.0, val quicPort: Int? = null) {
     /** HomeDoorTXT: no `p` is a plain door (a Sill from before pairing at home), "0" open, anything else pairing required. */
     enum class Door { PLAIN, PAIRING_REQUIRED, OPEN }
 
@@ -51,6 +51,7 @@ class HomeDiscovery(context: Context, private val onChange: (List<HomeMac>) -> U
     private var settleEnds: Double? = null
     /** The TXT record this browser last read for each name it lists (door, tag). */
     private val records = HashMap<String, Pair<HomeMac.Door, String?>>()
+    private val quicRecords = HashMap<String, Int?>()
     /** When each name shown was first listed. */
     private val since = HashMap<String, Double>()
 
@@ -115,7 +116,7 @@ class HomeDiscovery(context: Context, private val onChange: (List<HomeMac>) -> U
         val why = if (cameForward) "back on the screen" else "after $failures failure${if (failures == 1) "" else "s"} in a row"
         kept = shown()
         fresh.clear()
-        records.clear()
+        records.clear(); quicRecords.clear()
         queue.clear()
         retriedResolve.clear()
         failedAt = null
@@ -179,7 +180,7 @@ class HomeDiscovery(context: Context, private val onChange: (List<HomeMac>) -> U
 
     private fun lost(name: String) {
         queue.removeAll { it.serviceName == name }
-        records.remove(name)
+        records.remove(name); quicRecords.remove(name)
         val wasShown = fresh.remove(name) != null || kept.any { it.serviceName == name }
         kept = kept.filter { it.serviceName != name }
         if (wasShown) publish()
@@ -245,7 +246,11 @@ class HomeDiscovery(context: Context, private val onChange: (List<HomeMac>) -> U
         val host = address.hostAddress ?: return
         val o = endpointOverride
         val first = since.getOrPut(s.serviceName) { now() }
-        fresh[s.serviceName] = HomeMac(s.serviceName, o?.host ?: host, o?.port ?: s.port, record.first, record.second, first)
+        val quicPort = if (attrs.isEmpty()) quicRecords[s.serviceName] else {
+            attrs["q"]?.let { String(it, Charsets.UTF_8).toIntOrNull() }?.takeIf { it in 1..65535 }
+                .also { quicRecords[s.serviceName] = it }
+        }
+        fresh[s.serviceName] = HomeMac(s.serviceName, o?.host ?: host, o?.port ?: s.port, record.first, record.second, first, quicPort)
         publish()
     }
 

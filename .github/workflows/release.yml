@@ -25,7 +25,15 @@ jobs:
 
       - uses: android-actions/setup-android@v4
         with:
-          packages: platforms;android-37.0 build-tools;37.0.0
+          packages: platforms;android-37.0 build-tools;37.0.0 ndk;27.1.12297006
+
+      - name: Rust and Android targets
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-linux-android i686-linux-android x86_64-linux-android
+          cargo install cargo-ndk --version 4.1.2 --locked
+          cargo fetch --locked --manifest-path quic/Cargo.toml
 
       - uses: gradle/actions/setup-gradle@v6
 

@@ -134,6 +134,8 @@ fun ConnectScreen(client: SillClient) {
                     }
                 }
 
+                if (client.quicFailure) TextButton(onClick = { client.useAutomatic() }) { Text("Use Automatic") }
+
                 // Every Mac in its group, the groups in their order, then Other; one untitled section,
                 // the flat list it always was, while no Mac has a group.
                 val sections = ConnectionList.sections(entries, { it.macID }, groups)
