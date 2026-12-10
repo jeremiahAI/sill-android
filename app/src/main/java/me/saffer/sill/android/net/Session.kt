@@ -47,6 +47,7 @@ class Session(
     private val soundStats: () -> Pair<Int, Int>? = { null },
     advertisedQuic: Int = QuicChannels.GENERATION,
     private val inputScript: Int = 0,
+    private val inputIntervalMs: Int = 5,
 ) {
     interface Listener {
         /** On the reader thread. Frames go straight to the decoder from here. */
@@ -87,7 +88,7 @@ class Session(
                 for (i in 0 until inputScript) {
                     if (ended.get()) break
                     sendInput(Input.key(0x6a, (i + inputScript % 2) % 2 == 0, 0)) // USB HID F15
-                    Thread.sleep(5)
+                    Thread.sleep(inputIntervalMs.toLong())
                 }
             }, "sill-input-script").apply { isDaemon = true }.start()
         }

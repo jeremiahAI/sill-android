@@ -375,6 +375,7 @@ class SillClient(private val app: Context) : Session.Listener, VideoDecoder.Even
 
     var debugQuicGeneration: Int = QuicChannels.GENERATION
     var debugInputScript: Int = 0
+    var debugInputIntervalMs: Int = 5
 
     /** DEBUG only: browse a test service type, and reach what it lists at `override` (adb reverse). */
     fun debugDiscovery(type: String, override: Endpoint?) {
@@ -460,7 +461,8 @@ class SillClient(private val app: Context) : Session.Listener, VideoDecoder.Even
                 val s = Session(conn, deviceLabel, hello, this, dialStartedAt = ready.startedAt, routeKind = ready.route,
                     connectionMode = mode, soundStats = { sound?.takeSecond() },
                     advertisedQuic = quicAdvertised,
-                    inputScript = if (BuildConfig.DEBUG) debugInputScript else 0)
+                    inputScript = if (BuildConfig.DEBUG) debugInputScript else 0,
+                    inputIntervalMs = debugInputIntervalMs)
                 main.post {
                     if (gen != generation) { s.close("superseded"); return@post }
                     session = s

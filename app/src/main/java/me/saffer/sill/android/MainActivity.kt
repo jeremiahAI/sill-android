@@ -102,6 +102,7 @@ class MainActivity : ComponentActivity() {
         if (intent.hasExtra("quicGeneration")) client.debugQuicGeneration =
             me.saffer.sill.android.protocol.QuicGeneration.advertised(intent.getIntExtra("quicGeneration", 2))
         if (intent.hasExtra("inputScript")) client.debugInputScript = intent.getIntExtra("inputScript", 0).coerceAtLeast(0)
+        if (intent.hasExtra("inputIntervalMs")) client.debugInputIntervalMs = intent.getIntExtra("inputIntervalMs", 5).coerceIn(1, 1000)
         if (intent.hasExtra("quicPort")) client.debugQuic(intent.getIntExtra("quicPort", 0), intent.getStringExtra("pairAddress"))
         if (intent.getBooleanExtra("forget", false)) client.savedMacs.forEach { client.forget(it) }
         intent.getStringExtra("pairUrl")?.let { Log.i("Sill", "debug: pairing by link"); client.pairWithLink(it, intent.getStringExtra("pairAddress")) }
