@@ -39,7 +39,7 @@ object QuicNative {
     @JvmStatic external fun stats(handle: Long): LongArray
     /** null = 5ms poll timeout, empty = keyframe request, otherwise token/ref + StreamMessages. */
     @JvmStatic external fun readVideo(handle: Long): ByteArray?
-    /** Completed, rebuilt by parity, lost, data expected, data received; resets the interval. */
+    /** Completed, rebuilt by parity, lost, data expected, data received, feedback reports, feedback bytes; resets the interval. */
     @JvmStatic external fun videoCounters(handle: Long): LongArray
     @JvmStatic external fun sendDatagram(handle: Long, bytes: ByteArray)
     @JvmStatic external fun releaseStream(handle: Long, stream: Long)

@@ -1,8 +1,16 @@
-//! Generation 2 wire and reassembly. Time is supplied in monotonic milliseconds; no I/O/JNI.
+//! Generation 2 wire and reassembly. Time is supplied in monotonic microseconds (or ms via legacy helpers); no I/O/JNI.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub const PAYLOAD: usize = 1080;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FRAMES: usize = 64;
+const MAX_FEEDBACK_ENTRIES: usize = 67;
+const LOSS_WINDOW_US: u64 = 1_000_000;
+const SILENCE_US: u64 = 2_000_000;
+const REPORT_INTERVAL_US: u64 = 50_000;
+const REPORT_COMPLETE_MIN_US: u64 = 20_000;
+const LATE_DEADLINE_US: u64 = 20_000;
+const EXPIRY_US: u64 = 1_000_000;
+const RETRY_US: u64 = 500_000;
 
 pub fn mul(mut a: u8, mut b: u8) -> u8 {
     let mut p = 0;
@@ -314,11 +322,26 @@ pub struct Counters {
     pub lost: u64,
     pub expected: u64,
     pub received: u64,
+    pub reports: u64,
+    pub fb_bytes: u64,
 }
 #[derive(Debug, PartialEq)]
 pub enum Event {
     Frame(Vec<u8>),
     Loss,
+}
+struct FrameReport {
+    first_us: u32,
+    last_us: u32,
+    received: u16,
+    expected: u16,
+}
+struct ClosedFrame {
+    closed_at_us: u64,
+    epoch: u16,
+    frame: u32,
+    expected: u64,
+    received: u64,
 }
 // Receipt bitmaps survive hand-off until the next report, so a reordered original arriving
 // after parity completed a frame is still received, not spuriously reported as packet loss.
@@ -357,9 +380,23 @@ pub struct Reassembler {
     epoch_startup: bool,
     request_at: u64,
     counters: Counters,
+    fb_seq: u16,
+    highest: u32,
+    completed: u32,
+    completed_bitmap: u32,
+    fb_entries: BTreeMap<u32, FrameReport>,
+    closed_frames: VecDeque<ClosedFrame>,
+    first_datagram_us: Option<u64>,
+    last_datagram_us: Option<u64>,
+    last_report_us: Option<u64>,
+    completed_since_report: bool,
 }
 impl Reassembler {
-    pub fn push(&mut self, bytes: &[u8], now: u64) {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn push(&mut self, bytes: &[u8], now_ms: u64) {
+        self.push_us(bytes, now_ms.saturating_mul(1000));
+    }
+    pub fn push_us(&mut self, bytes: &[u8], now_us: u64) {
         let Some((h, p)) = Header::parse(bytes) else {
             return;
         };
@@ -373,15 +410,24 @@ impl Reassembler {
         if self.epoch != Some(h.epoch) {
             let old = std::mem::take(&mut self.frames);
             for (id, f) in old {
-                self.account(id, &f);
+                self.account(id, &f, now_us);
             }
             self.epoch = Some(h.epoch);
             self.next = 1;
             self.waiting = true;
             self.epoch_startup = true;
-            self.request_at = now + 500;
+            self.request_at = now_us + RETRY_US;
             self.events.clear();
+            self.highest = 0;
+            self.completed = 0;
+            self.completed_bitmap = 0;
+            self.fb_entries.clear();
+            self.completed_since_report = false;
         }
+        self.first_datagram_us.get_or_insert(now_us);
+        self.last_datagram_us = Some(now_us);
+        self.highest = self.highest.max(h.frame);
+        self.record_arrival(h, now_us);
         if (h.frame as u64) < self.next {
             if self
                 .receipts
@@ -389,24 +435,94 @@ impl Reassembler {
                 .is_some_and(|r| r.receive(h))
             {
                 self.counters.received += 1;
+                if let Some(c) = self
+                    .closed_frames
+                    .iter_mut()
+                    .rev()
+                    .find(|c| c.epoch == h.epoch && c.frame == h.frame)
+                {
+                    c.received = (c.received + 1).min(c.expected);
+                }
             }
             return;
         }
         let f = self
             .frames
             .entry(h.frame)
-            .or_insert_with(|| Frame::new(h, now));
+            .or_insert_with(|| Frame::new(h, now_us));
         let was_complete = f.complete.is_some();
-        f.insert(h, p, now);
+        f.insert(h, p, now_us);
         if !was_complete && f.complete.is_some() {
             self.counters.completed += 1;
             if f.rebuilt {
                 self.counters.parity += 1;
             }
+            self.record_completed(h.frame);
+            self.completed_since_report = true;
         }
-        self.advance(now);
+        self.advance_us(now_us);
     }
-    fn account(&mut self, id: u32, f: &Frame) {
+    fn record_arrival(&mut self, h: Header, now_us: u64) {
+        let known_nr = if !h.parity() {
+            Some((h.k, h.r))
+        } else if h.k < 100 {
+            Some((h.block * 100 + h.k, h.r))
+        } else {
+            self.frames
+                .get(&h.frame)
+                .and_then(|f| f.n.map(|n| (n, f.r)))
+                .or_else(|| self.receipts.get(&(h.epoch, h.frame)).map(|r| (r.n, r.r)))
+        };
+        let expected =
+            known_nr.map(|(n, r)| (n + n.div_ceil(100) * r).min(u16::MAX as usize) as u16);
+        let ts = now_us as u32;
+        self.fb_entries
+            .entry(h.frame)
+            .and_modify(|e| {
+                e.last_us = ts;
+                e.received = e.received.saturating_add(1);
+                if e.expected == 0 {
+                    if let Some(exp) = expected {
+                        e.expected = exp;
+                    }
+                }
+            })
+            .or_insert(FrameReport {
+                first_us: ts,
+                last_us: ts,
+                received: 1,
+                expected: expected.unwrap_or(0),
+            });
+    }
+    fn record_completed(&mut self, frame: u32) {
+        if self.completed == 0 {
+            self.completed = frame;
+            self.completed_bitmap = 1;
+        } else if frame > self.completed {
+            let shift = frame - self.completed;
+            self.completed_bitmap = if shift >= 32 {
+                1
+            } else {
+                (self.completed_bitmap << shift) | 1
+            };
+            self.completed = frame;
+        } else {
+            let diff = self.completed - frame;
+            if diff < 32 {
+                self.completed_bitmap |= 1u32 << diff;
+            }
+        }
+    }
+    fn prune_closed(&mut self, now_us: u64) {
+        while self
+            .closed_frames
+            .front()
+            .is_some_and(|c| now_us.saturating_sub(c.closed_at_us) > LOSS_WINDOW_US)
+        {
+            self.closed_frames.pop_front();
+        }
+    }
+    fn account(&mut self, id: u32, f: &Frame, now_us: u64) {
         // No packet count can be inferred for an entirely absent frame. Parity-only full
         // blocks reveal a lower bound, not N; count only the data slots we know existed.
         let expected = f.n.unwrap_or_else(|| {
@@ -416,8 +532,19 @@ impl Reassembler {
                 .max()
                 .unwrap_or(0)
         });
+        let received = f.originals.len() as u64;
         self.counters.expected += expected as u64;
-        self.counters.received += f.originals.len() as u64;
+        self.counters.received += received;
+        if expected > 0 {
+            self.prune_closed(now_us);
+            self.closed_frames.push_back(ClosedFrame {
+                closed_at_us: now_us,
+                epoch: self.epoch.unwrap(),
+                frame: id,
+                expected: expected as u64,
+                received: received.min(expected as u64),
+            });
+        }
         if let Some(n) = f.n {
             let mut receipt = Receipt {
                 n,
@@ -436,7 +563,7 @@ impl Reassembler {
             }
         }
     }
-    fn abandon_before(&mut self, until: u64, now: u64, request: bool) {
+    fn abandon_before(&mut self, until: u64, now_us: u64, request: bool) {
         if until <= self.next {
             return;
         }
@@ -452,19 +579,23 @@ impl Reassembler {
             if f.complete.is_some() {
                 lost -= 1;
             }
-            self.account(id, &f);
+            self.account(id, &f, now_us);
         }
         self.next = until;
         if lost != 0 {
             self.counters.lost += lost;
             self.waiting = true;
-            if request && (!self.epoch_startup || now >= self.request_at) {
+            if request && (!self.epoch_startup || now_us >= self.request_at) {
                 self.events.push_back(Event::Loss);
-                self.request_at = now + 500;
+                self.request_at = now_us + RETRY_US;
             }
         }
     }
-    pub fn advance(&mut self, now: u64) {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn advance(&mut self, now_ms: u64) {
+        self.advance_us(now_ms.saturating_mul(1000));
+    }
+    pub fn advance_us(&mut self, now_us: u64) {
         loop {
             if let Some(f) = self
                 .frames
@@ -473,7 +604,7 @@ impl Reassembler {
             {
                 let key = f.key;
                 let f = self.frames.remove(&(self.next as u32)).unwrap();
-                self.account(self.next as u32, &f);
+                self.account(self.next as u32, &f, now_us);
                 self.next += 1;
                 if key {
                     self.waiting = false;
@@ -490,7 +621,7 @@ impl Reassembler {
                 .find(|(_, f)| f.key && f.complete.is_some())
             {
                 // A complete keyframe already satisfies recovery: don't request another.
-                self.abandon_before(id as u64, now, false);
+                self.abandon_before(id as u64, now_us, false);
                 continue;
             }
             let later = self
@@ -500,15 +631,15 @@ impl Reassembler {
                 .min_by_key(|(_, f)| f.complete.unwrap())
                 .map(|(&id, f)| (id, f.complete.unwrap()));
             if let Some((id, completed)) = later {
-                if now.saturating_sub(completed) >= 20 {
-                    self.abandon_before(id as u64, now, true);
+                if now_us.saturating_sub(completed) >= LATE_DEADLINE_US {
+                    self.abandon_before(id as u64, now_us, true);
                     continue;
                 }
             }
             let expired = self
                 .frames
                 .iter()
-                .filter(|(_, f)| now.saturating_sub(f.born) >= 1000)
+                .filter(|(_, f)| now_us.saturating_sub(f.born) >= EXPIRY_US)
                 .map(|(&id, _)| id)
                 .max();
             let oversized = self.frames.len() > MAX_FRAMES
@@ -516,21 +647,96 @@ impl Reassembler {
             if let Some(id) =
                 expired.or_else(|| oversized.then(|| *self.frames.first_key_value().unwrap().0))
             {
-                self.abandon_before(id as u64 + 1, now, true);
+                self.abandon_before(id as u64 + 1, now_us, true);
                 continue;
             }
             break;
         }
-        if self.waiting && now >= self.request_at {
+        if self.waiting && now_us >= self.request_at {
             self.events.push_back(Event::Loss);
-            self.request_at = now + 500;
+            self.request_at = now_us + RETRY_US;
+        }
+    }
+    /// Build a type 2 feedback datagram (section 6.1) if a video datagram arrived in the last 2 s.
+    pub fn feedback(&mut self, now_us: u64) -> Option<Vec<u8>> {
+        let last = self.last_datagram_us?;
+        if now_us.saturating_sub(last) >= SILENCE_US {
+            return None;
+        }
+        self.prune_closed(now_us);
+        let (expected, received) = self
+            .closed_frames
+            .iter()
+            .fold((0u64, 0u64), |(e, r), c| (e + c.expected, r + c.received));
+        let lost = expected.saturating_sub(received);
+        let loss_permille = if expected == 0 {
+            0u16
+        } else {
+            ((lost as u128 * 1000) / expected as u128).min(1000) as u16
+        };
+
+        self.fb_seq = self.fb_seq.wrapping_add(1);
+        self.last_report_us = Some(now_us);
+        self.completed_since_report = false;
+
+        let entries = std::mem::take(&mut self.fb_entries);
+        let skip = entries.len().saturating_sub(MAX_FEEDBACK_ENTRIES);
+        let count = entries.len() - skip;
+        let mut out = Vec::with_capacity(25 + count * 16);
+        out.push(2);
+        out.push(1);
+        out.extend(self.fb_seq.to_be_bytes());
+        out.extend(self.epoch.unwrap_or(0).to_be_bytes());
+        out.extend(self.highest.to_be_bytes());
+        out.extend(self.completed.to_be_bytes());
+        out.extend(self.completed_bitmap.to_be_bytes());
+        out.extend(0xFFFF_FFFFu32.to_be_bytes());
+        out.extend(loss_permille.to_be_bytes());
+        out.push(count as u8);
+        for (frame, e) in entries.into_iter().skip(skip) {
+            out.extend(frame.to_be_bytes());
+            out.extend(e.first_us.to_be_bytes());
+            out.extend(e.last_us.to_be_bytes());
+            out.extend(e.received.to_be_bytes());
+            out.extend(e.expected.to_be_bytes());
+        }
+        debug_assert!(out.len() <= 1100);
+        self.counters.reports += 1;
+        self.counters.fb_bytes += out.len() as u64;
+        Some(out)
+    }
+    /// Cadence: every 50 ms while datagrams arrived in the last 2 s, plus right after a frame
+    /// completes if >= 20 ms have passed since the last report.
+    pub fn maybe_feedback(&mut self, now_us: u64) -> Option<Vec<u8>> {
+        let last = self.last_datagram_us?;
+        if now_us.saturating_sub(last) >= SILENCE_US {
+            return None;
+        }
+        let due = match self.last_report_us {
+            Some(prev) => {
+                let elapsed = now_us.saturating_sub(prev);
+                elapsed >= REPORT_INTERVAL_US
+                    || (self.completed_since_report && elapsed >= REPORT_COMPLETE_MIN_US)
+            }
+            None => {
+                self.completed_since_report
+                    || self
+                        .first_datagram_us
+                        .is_some_and(|first| now_us.saturating_sub(first) >= REPORT_INTERVAL_US)
+            }
+        };
+        if due {
+            self.feedback(now_us)
+        } else {
+            None
         }
     }
     pub fn pop(&mut self) -> Option<Event> {
         self.events.pop_front()
     }
     pub fn take_counters(&mut self) -> Counters {
-        self.receipts.clear();
+        // Receipts stay (bounded to 256): a late original after this read must still
+        // correct the rolling loss window that feedback reports.
         std::mem::take(&mut self.counters)
     }
 }
@@ -819,7 +1025,8 @@ mod tests {
                 parity: 1,
                 expected: 3,
                 received: 3,
-                lost: 0
+                lost: 0,
+                ..Counters::default()
             }
         );
         v.push(&ps[0], 7);
@@ -858,5 +1065,161 @@ mod tests {
         assert_eq!(c.received, 101);
         assert_eq!(c.expected, 101);
         assert_eq!(c.parity, 1);
+    }
+    #[test]
+    fn feedback_exact_contract_vector() {
+        let mut v = Reassembler::default();
+        // Close frame 36 with 3 lost out of 246 data packets, then complete frames 37..=40 (1 packet each).
+        // Total closed over the last 1 s: 250 expected, 247 received -> 3/250 = 12 ‰.
+        // Completed frames: 37, 38, 39, 40 -> completed = 40, bitmap = 0x0000_000F (frame 36 missing).
+        let p36 = packets(3, 36, false, 246, 0).1;
+        for p in &p36[..243] {
+            v.push_us(p, 500_000);
+        }
+        v.push_us(&packets(3, 37, true, 1, 0).1[0], 600_000);
+        v.push_us(&packets(3, 38, false, 1, 0).1[0], 700_000);
+        v.push_us(&packets(3, 39, false, 1, 0).1[0], 800_000);
+        v.push_us(&packets(3, 40, false, 1, 0).1[0], 900_000);
+        // Flush prior frame entries and reset sequence so the vector report is seq 1.
+        assert!(v.feedback(950_000).is_some());
+        v.fb_seq = 0;
+
+        // Frame 41: 7 of 8 packets received between 1_000_000 and 1_004_500 µs (still open).
+        let p41 = packets(3, 41, false, 8, 0).1;
+        let times = [
+            1_000_000u64,
+            1_000_750,
+            1_001_500,
+            1_002_250,
+            1_003_000,
+            1_003_750,
+            1_004_500,
+        ];
+        for (p, &t) in p41[..7].iter().zip(&times) {
+            v.push_us(p, t);
+        }
+
+        let fb = v.feedback(1_005_000).unwrap();
+        assert_eq!(fb.len(), 41);
+        assert_eq!(
+            hex(&fb),
+            "02010001000300000029000000280000000fffffffff000c0100000029000f4240000f53d400070008"
+        );
+    }
+    #[test]
+    fn feedback_arrival_time_u32_wraparound() {
+        let mut v = Reassembler::default();
+        let p = packets(1, 1, true, 3, 0).1;
+        let t0 = (u32::MAX as u64) - 500;
+        let t1 = (u32::MAX as u64) + 1; // wraps to 0
+        let t2 = (u32::MAX as u64) + 1501; // wraps to 1500
+        v.push_us(&p[0], t0);
+        v.push_us(&p[1], t1);
+        v.push_us(&p[2], t2);
+
+        let fb = v.feedback(t2 + 100).unwrap();
+        assert_eq!(fb.len(), 41);
+        assert_eq!(fb[24], 1);
+        let first = u32::from_be_bytes(fb[29..33].try_into().unwrap());
+        let last = u32::from_be_bytes(fb[33..37].try_into().unwrap());
+        assert_eq!(first, t0 as u32);
+        assert_eq!(last, t2 as u32);
+        assert_eq!(last.wrapping_sub(first), 2001);
+        assert_eq!(u16::from_be_bytes(fb[37..39].try_into().unwrap()), 3);
+        assert_eq!(u16::from_be_bytes(fb[39..41].try_into().unwrap()), 3);
+    }
+    #[test]
+    fn feedback_caps_at_67_entries_dropping_oldest() {
+        let mut v = Reassembler::default();
+        for frame in 1..=70u32 {
+            let p = packets(1, frame, frame == 1, 1, 0).1;
+            v.push_us(&p[0], frame as u64 * 1000);
+        }
+        let fb = v.feedback(71_000).unwrap();
+        assert_eq!(fb[24], 67);
+        assert_eq!(fb.len(), 25 + 67 * 16);
+        assert!(fb.len() <= 1100);
+        for i in 0..67usize {
+            let off = 25 + i * 16;
+            let frame = u32::from_be_bytes(fb[off..off + 4].try_into().unwrap());
+            assert_eq!(frame, (i + 4) as u32);
+        }
+    }
+    #[test]
+    fn feedback_none_after_two_seconds_of_silence_and_before_any_video() {
+        let mut v = Reassembler::default();
+        assert!(v.feedback(0).is_none());
+        assert!(v.maybe_feedback(0).is_none());
+
+        v.push_us(&packets(1, 1, true, 1, 0).1[0], 1_000_000);
+        assert!(v.feedback(2_999_999).is_some());
+        assert!(v.feedback(3_000_000).is_none());
+        assert!(v.feedback(5_000_000).is_none());
+        assert!(v.maybe_feedback(3_000_000).is_none());
+    }
+    #[test]
+    fn feedback_clears_entries_and_counts_reports_and_bytes() {
+        let mut v = Reassembler::default();
+        v.push_us(&packets(1, 1, true, 1, 0).1[0], 10_000);
+        let first = v.feedback(20_000).unwrap();
+        assert_eq!(first.len(), 41);
+        assert_eq!(u16::from_be_bytes(first[2..4].try_into().unwrap()), 1);
+        assert_eq!(first[24], 1);
+
+        // Second report within 2 s with no new packets has 0 entries and incremented seq.
+        let second = v.feedback(70_000).unwrap();
+        assert_eq!(second.len(), 25);
+        assert_eq!(u16::from_be_bytes(second[2..4].try_into().unwrap()), 2);
+        assert_eq!(second[24], 0);
+
+        let c = v.take_counters();
+        assert_eq!(c.reports, 2);
+        assert_eq!(c.fb_bytes, 41 + 25);
+    }
+    #[test]
+    fn feedback_cadence_50ms_and_20ms_on_completion() {
+        let mut v = Reassembler::default();
+        // Frame 1 completes at 10_000 -> first report fires immediately.
+        v.push_us(&packets(1, 1, true, 1, 0).1[0], 10_000);
+        assert!(v.maybe_feedback(10_000).is_some());
+
+        // Frame 2 completes 19 ms later -> suppressed (< 20 ms).
+        v.push_us(&packets(1, 2, false, 1, 0).1[0], 29_000);
+        assert!(v.maybe_feedback(29_000).is_none());
+
+        // At +20 ms since last report, completion triggers immediately.
+        let fb = v.maybe_feedback(30_000).unwrap();
+        assert_eq!(fb[24], 1);
+
+        // Without another completion, nothing at +49 ms, fires at +50 ms.
+        assert!(v.maybe_feedback(79_999).is_none());
+        let fb = v.maybe_feedback(80_000).unwrap();
+        assert_eq!(fb[24], 0);
+    }
+    #[test]
+    fn feedback_counts_parity_and_unknown_expected_until_k_known() {
+        let mut v = Reassembler::default();
+        // 101 data packets + 2 parity per block -> total expected = 101 + 2 * 2 = 105.
+        let (_, ps) = packets(1, 1, true, 101, 2);
+        // Block 0 parity packet (k == 100) does not reveal N yet -> expected == 0.
+        v.push_us(&ps[101], 1_000);
+        let fb = v.feedback(2_000).unwrap();
+        assert_eq!(u16::from_be_bytes(fb[37..39].try_into().unwrap()), 1);
+        assert_eq!(u16::from_be_bytes(fb[39..41].try_into().unwrap()), 0);
+
+        // Once a data packet arrives, expected becomes K + R*blocks = 105.
+        v.push_us(&ps[0], 3_000);
+        let fb = v.feedback(4_000).unwrap();
+        assert_eq!(u16::from_be_bytes(fb[37..39].try_into().unwrap()), 1);
+        assert_eq!(u16::from_be_bytes(fb[39..41].try_into().unwrap()), 105);
+
+        // Complete a 2-packet frame with 1 parity packet; parity arriving after handoff is still counted.
+        let (_, p2) = packets(1, 2, true, 2, 1);
+        v.push_us(&p2[0], 10_000);
+        v.push_us(&p2[1], 11_000);
+        v.push_us(&p2[2], 12_000);
+        let fb = v.feedback(13_000).unwrap();
+        assert_eq!(u16::from_be_bytes(fb[37..39].try_into().unwrap()), 3);
+        assert_eq!(u16::from_be_bytes(fb[39..41].try_into().unwrap()), 3);
     }
 }

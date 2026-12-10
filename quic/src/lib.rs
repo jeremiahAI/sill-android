@@ -541,12 +541,12 @@ pub extern "system" fn Java_me_saffer_sill_android_net_QuicNative_close(
     }
 }
 
-fn video_now() -> u64 {
+fn video_now_us() -> u64 {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     START
         .get_or_init(std::time::Instant::now)
         .elapsed()
-        .as_millis() as u64
+        .as_micros() as u64
 }
 
 /// One consumer per connection. null = poll timeout; empty = request keyframe; otherwise
@@ -563,20 +563,36 @@ pub extern "system" fn Java_me_saffer_sill_android_net_QuicNative_readVideo(
         runtime().block_on(async {
             let deadline = tokio::time::Instant::now() + Duration::from_millis(5);
             loop {
-                {
+                let (fb, event) = {
                     let mut v = l.video.lock().unwrap();
-                    v.advance(video_now());
-                    if let Some(event) = v.pop() {
-                        return Ok(Some(match event {
-                            video::Event::Frame(unit) => unit,
-                            video::Event::Loss => Vec::new(),
-                        }));
-                    }
+                    let now_us = video_now_us();
+                    v.advance_us(now_us);
+                    (v.maybe_feedback(now_us), v.pop())
+                };
+                if let Some(bytes) = fb {
+                    let _ = c.send_datagram(bytes.into());
+                }
+                if let Some(event) = event {
+                    return Ok(Some(match event {
+                        video::Event::Frame(unit) => unit,
+                        video::Event::Loss => Vec::new(),
+                    }));
                 }
                 match tokio::time::timeout_at(deadline, c.read_datagram()).await {
-                    Ok(Ok(bytes)) => l.video.lock().unwrap().push(&bytes, video_now()),
+                    Ok(Ok(bytes)) => l.video.lock().unwrap().push_us(&bytes, video_now_us()),
                     Ok(Err(e)) => return Err(e.to_string()),
-                    Err(_) => return Ok(None),
+                    Err(_) => {
+                        let fb = {
+                            let mut v = l.video.lock().unwrap();
+                            let now_us = video_now_us();
+                            v.advance_us(now_us);
+                            v.maybe_feedback(now_us)
+                        };
+                        if let Some(bytes) = fb {
+                            let _ = c.send_datagram(bytes.into());
+                        }
+                        return Ok(None);
+                    }
                 }
             }
         })
@@ -611,10 +627,12 @@ pub extern "system" fn Java_me_saffer_sill_android_net_QuicNative_videoCounters(
             s.lost as i64,
             s.expected as i64,
             s.received as i64,
+            s.reports as i64,
+            s.fb_bytes as i64,
         ]
     });
     match result {
-        Ok(v) => match env.new_long_array(5).and_then(|a| {
+        Ok(v) => match env.new_long_array(7).and_then(|a| {
             env.set_long_array_region(&a, 0, &v)?;
             Ok(a)
         }) {

@@ -346,7 +346,7 @@ class Session(
         }
         lastStats = stats
         val video = if (datagramVideo) runCatching { conn.videoCounters() }.getOrNull() else null
-        if (video != null) Log.i("SillQuic", "video: completed ${video[0]} parity ${video[1]} lost ${video[2]} expected ${video[3]} received ${video[4]} maxGapMs $maxGap")
+        if (video != null) Log.i("SillQuic", "video: completed ${video[0]} parity ${video[1]} lost ${video[2]} expected ${video[3]} received ${video[4]} maxGapMs $maxGap reports ${video[5]} fbBytes ${video[6]}")
         val loss = video?.let { if (it[3] == 0L) 0.0 else (100.0 * (it[3] - it[4]) / it[3]).coerceIn(0.0, 100.0) }
         val sound = runCatching(soundStats).getOrNull()
         sendJson(Kind.CLIENT_STATS, Payloads.clientStats(
