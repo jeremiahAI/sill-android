@@ -153,3 +153,38 @@ successful dial and `first frame in … ms` once per session, timed from dial st
 output. Native RTT/UDP byte/loss counters are available through `Session.conn.stats()`; they add
 no periodic log output. Actual stream interoperability, Keystore signing, path loss/silence,
 NSD and the settings layout must be checked on a device against the matching Mac host.
+
+## QUIC step 2 (generation 2)
+
+The exact wire contract is `~/Code/sill-quic-spikes/step2/step2-contract.md`; it takes precedence
+over `notes/quic/design.md`. Hello advertises 2 by default. The first window list selects the
+connection's generation; generation 1 keeps its unchanged StreamMessages and TCP stays unchanged.
+Both generations enable RFC 9221 datagrams. Generation 2 reassembles type-1 video with Cauchy
+Reed–Solomon parity in Rust, then feeds the existing MessageReader and video handler. Reliable
+input gets a sequence prefix and a type-5 copy 4 ms after its write; unpressed pointer moves use
+type 6 and retain the 8 ms coalescing interval.
+
+DEBUG-only intent extras: `quicGeneration=1` forces the old hello for comparison (2 is the default),
+and `inputScript=N` sends exactly N F15 key events through the normal input path at roughly 200/s
+once the first picture decodes. Use N=10000 for the host's ordering/duplicate measurement. Events
+are down/up pairs; odd N starts with a key-up, followed by pairs. Existing `connectionMode` and
+`quicPort` extras still apply. No test extra is accepted in release builds.
+
+Once per second, logcat tag `SillQuic` reports:
+`video: completed C parity P lost L expected E received R maxGapMs G`.
+G measures gaps between frames handed to the decoder, with a gap spanning reporting boundaries
+attributed to the second in which the next frame arrives. ClientStats adds optional `videoLoss`
+only on generation 2: 100 × (E − R) / E, or 0 when E is zero.
+
+Implementation choices where the contract leaves an edge unspecified: the one-byte block limits
+N to 25,600, tighter than the stated u16 bound. An entirely absent frame contributes to frames
+lost but cannot contribute an unknown packet count. Packet counts are attributed when a frame
+is handed on or retired; receipt bitmaps accept late original packets until the next report
+(up to 256 retired frames), so parity repair itself is not counted as reception. A completed
+keyframe abandons earlier incomplete frames without requesting another keyframe. Epoch comparison
+uses wrapping u16 serial arithmetic. Scroll gesture phase records use the scroll count of one.
+
+Host checks require no device: `cd quic && cargo test --locked --offline`. Android builds use the
+same three-target cargo-ndk command above. Run `./gradlew testDebugUnitTest` and
+`./gradlew assembleDebug -PsillIdSuffix=.quic` to verify the JVM suite and build an isolated APK;
+no installation is needed. No Rust crates or Gradle dependencies were added.

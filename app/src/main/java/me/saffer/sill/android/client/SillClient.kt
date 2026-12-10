@@ -373,6 +373,9 @@ class SillClient(private val app: Context) : Session.Listener, VideoDecoder.Even
     fun startDiscovery() = discovery.start()
     fun stopDiscovery() = discovery.stop()
 
+    var debugQuicGeneration: Int = QuicChannels.GENERATION
+    var debugInputScript: Int = 0
+
     /** DEBUG only: browse a test service type, and reach what it lists at `override` (adb reverse). */
     fun debugDiscovery(type: String, override: Endpoint?) {
         discovery.stop()
@@ -447,14 +450,17 @@ class SillClient(private val app: Context) : Session.Listener, VideoDecoder.Even
                     if (!success) quicOutcome(mac.macID, route, success = false)
                 }
                 val conn = ready.link
+                val quicAdvertised = if (BuildConfig.DEBUG) debugQuicGeneration else QuicChannels.GENERATION
                 val hello = Payloads.hello(
                     BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE.toString(), deviceLabel,
                     audio = sound?.codecs?.takeIf { it.isNotEmpty() }, offConsoleView = LockedMac.VIEW_GENERATION,
                     textFocus = TextFocus.GENERATION,
-                    quic = QuicChannels.GENERATION.takeIf { conn.isQuic },
+                    quic = quicAdvertised.takeIf { conn.isQuic },
                 )
                 val s = Session(conn, deviceLabel, hello, this, dialStartedAt = ready.startedAt, routeKind = ready.route,
-                    connectionMode = mode, soundStats = { sound?.takeSecond() })
+                    connectionMode = mode, soundStats = { sound?.takeSecond() },
+                    advertisedQuic = quicAdvertised,
+                    inputScript = if (BuildConfig.DEBUG) debugInputScript else 0)
                 main.post {
                     if (gen != generation) { s.close("superseded"); return@post }
                     session = s

@@ -1,10 +1,10 @@
 package me.saffer.sill.android.protocol
 
-/** Mirrors the host's QUICChannels.swift, generation 1: ONE channel byte, then unchanged
- * 14-byte-header messages. No datagrams or input sequence prefix in this generation.
+/** Mirrors the host's QUICChannels.swift: ONE channel byte per stream. Generation 1
+ * keeps unchanged StreamMessages; generation 2 adds datagram video and sequenced input.
  * A receiver routes by message kind, accepting any kind on any host stream. */
 object QuicChannels {
-    const val GENERATION = 1
+    const val GENERATION = 2
     const val CONTROL = 1
     const val INPUT = 2
     const val AUDIO = 3

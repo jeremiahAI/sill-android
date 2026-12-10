@@ -21,6 +21,9 @@ interface SessionLink {
     fun accept(): HostStream
     fun close()
     fun stats(): LongArray? = null
+    fun readVideo(): ByteArray? = null
+    fun videoCounters(): LongArray? = null
+    fun sendDatagram(bytes: ByteArray) {}
 }
 
 class HostStream(val input: InputStream, val release: () -> Unit) {
@@ -71,6 +74,9 @@ class QuicLink private constructor(
         return HostStream(input(stream)) { QuicNative.releaseStream(handle, stream) }
     }
     override fun stats(): LongArray = QuicNative.stats(handle)
+    override fun readVideo(): ByteArray? = QuicNative.readVideo(handle)
+    override fun videoCounters(): LongArray = QuicNative.videoCounters(handle)
+    override fun sendDatagram(bytes: ByteArray) = QuicNative.sendDatagram(handle, bytes)
     override fun close() { if (closed.compareAndSet(false, true)) QuicNative.close(handle) }
 
     companion object {

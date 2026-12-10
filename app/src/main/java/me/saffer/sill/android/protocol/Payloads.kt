@@ -89,12 +89,13 @@ object Payloads {
     /** Kind 12. `audioBehindMs` and `audioLate`: nil until this session played sound (Viewport.swift). */
     fun clientStats(
         fps: Int, frameAgeMs: Int, rttMs: Int, device: String, frameAgeMaxMs: Int, rttMaxMs: Int,
-        audioBehindMs: Int? = null, audioLate: Int? = null,
+        audioBehindMs: Int? = null, audioLate: Int? = null, videoLoss: Double? = null,
     ): String {
         val o = JSONObject().put("fps", fps).put("frameAgeMs", frameAgeMs).put("rttMs", rttMs).put("device", device)
             .put("frameAgeMaxMs", frameAgeMaxMs).put("rttMaxMs", rttMaxMs)
         audioBehindMs?.let { o.put("audioBehindMs", it) }
         audioLate?.let { o.put("audioLate", it) }
+        videoLoss?.let { o.put("videoLoss", it) }
         return o.toString()
     }
 

@@ -1,6 +1,8 @@
 //! Blocking JNI facade over one process-wide Tokio runtime. Java owns reader/writer threads;
 //! each stream has independent async read/write locks. Handle tables own Arcs, never raw pointers:
 //! closing a connection removes its handle and aborts all pending I/O, including a losing dial.
+mod video;
+
 use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
 use jni::sys::{jbyteArray, jint, jlong, jlongArray};
 use jni::{JNIEnv, JavaVM};
@@ -42,6 +44,7 @@ struct State {
 struct Link {
     state: Mutex<State>,
     cancelled: AtomicBool,
+    video: Mutex<video::Reassembler>,
 }
 static NEXT: AtomicI64 = AtomicI64::new(1);
 fn links() -> &'static Mutex<HashMap<i64, Arc<Link>>> {
@@ -251,7 +254,8 @@ pub extern "system" fn Java_me_saffer_sill_android_net_QuicNative_connect(
                 .try_into()
                 .map_err(|e| format!("{e}"))?,
         ));
-        transport.datagram_receive_buffer_size(None);
+        transport.datagram_receive_buffer_size(Some(8 * 1024 * 1024));
+        transport.datagram_send_buffer_size(256 * 1024);
         // One, never zero: Network.framework's accepted group stays "waiting, network is down"
         // (no host stream can be opened, no peer certificate read) while the peer grants it no
         // bidirectional stream. The host opens none; a stream it did open is refused by channel.
@@ -534,5 +538,114 @@ pub extern "system" fn Java_me_saffer_sill_android_net_QuicNative_close(
         }
         s.sends.clear();
         s.recvs.clear();
+    }
+}
+
+fn video_now() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+/// One consumer per connection. null = poll timeout; empty = request keyframe; otherwise
+/// the complete token/ref/messages unit. All timers keep running even if no datagram arrives.
+#[no_mangle]
+pub extern "system" fn Java_me_saffer_sill_android_net_QuicNative_readVideo(
+    mut env: JNIEnv,
+    _: JClass,
+    id: jlong,
+) -> jbyteArray {
+    let result = (|| -> Result<Option<Vec<u8>>> {
+        let l = link(id)?;
+        let c = connection(&l)?;
+        runtime().block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(5);
+            loop {
+                {
+                    let mut v = l.video.lock().unwrap();
+                    v.advance(video_now());
+                    if let Some(event) = v.pop() {
+                        return Ok(Some(match event {
+                            video::Event::Frame(unit) => unit,
+                            video::Event::Loss => Vec::new(),
+                        }));
+                    }
+                }
+                match tokio::time::timeout_at(deadline, c.read_datagram()).await {
+                    Ok(Ok(bytes)) => l.video.lock().unwrap().push(&bytes, video_now()),
+                    Ok(Err(e)) => return Err(e.to_string()),
+                    Err(_) => return Ok(None),
+                }
+            }
+        })
+    })();
+    match result {
+        Ok(Some(v)) => match env.byte_array_from_slice(&v) {
+            Ok(a) => a.into_raw(),
+            Err(e) => {
+                fail(&mut env, e.to_string());
+                std::ptr::null_mut()
+            }
+        },
+        Ok(None) => std::ptr::null_mut(),
+        Err(e) => {
+            fail(&mut env, e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_me_saffer_sill_android_net_QuicNative_videoCounters(
+    mut env: JNIEnv,
+    _: JClass,
+    id: jlong,
+) -> jlongArray {
+    let result = link(id).map(|l| {
+        let s = l.video.lock().unwrap().take_counters();
+        [
+            s.completed as i64,
+            s.parity as i64,
+            s.lost as i64,
+            s.expected as i64,
+            s.received as i64,
+        ]
+    });
+    match result {
+        Ok(v) => match env.new_long_array(5).and_then(|a| {
+            env.set_long_array_region(&a, 0, &v)?;
+            Ok(a)
+        }) {
+            Ok(a) => a.into_raw(),
+            Err(e) => {
+                fail(&mut env, e.to_string());
+                std::ptr::null_mut()
+            }
+        },
+        Err(e) => {
+            fail(&mut env, e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_me_saffer_sill_android_net_QuicNative_sendDatagram(
+    env: JNIEnv,
+    _: JClass,
+    id: jlong,
+    bytes: JByteArray,
+) {
+    // Copies and moves are best-effort, including teardown and unavailable datagrams.
+    let Ok(bytes) = env.convert_byte_array(bytes) else {
+        return;
+    };
+    if bytes.len() > 1100 || !matches!(bytes.first(), Some(5 | 6)) {
+        return;
+    }
+    if let Ok(c) = link(id).and_then(|l| connection(&l)) {
+        let _ = c.send_datagram(bytes.into());
     }
 }
