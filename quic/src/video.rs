@@ -739,7 +739,9 @@ impl Reassembler {
         self.completed_since_report = false;
 
         let entries = std::mem::take(&mut self.fb_entries);
-        let skip = entries.len().saturating_sub(MAX_FEEDBACK_ENTRIES);
+        // Version 2's 8-byte trailer leaves room for one entry fewer (33 + 66 × 16 = 1089).
+        let max = if self.gen3 { MAX_FEEDBACK_ENTRIES - 1 } else { MAX_FEEDBACK_ENTRIES };
+        let skip = entries.len().saturating_sub(max);
         let count = entries.len() - skip;
         let mut out = Vec::with_capacity(33 + count * 16);
         out.push(2);
@@ -835,10 +837,10 @@ impl Reassembler {
             self.decoded_set.pop_front();
         }
         self.decoded_set.push_back(frame);
-        if self.decoded == 0 || frame > self.decoded.wrapping_add(31) {
+        if self.decoded == 0 || frame.wrapping_sub(self.decoded) >= 32 {
             self.decoded_bitmap = 1;
         } else {
-            self.decoded_bitmap = (self.decoded_bitmap << (frame - self.decoded)) | 1;
+            self.decoded_bitmap = (self.decoded_bitmap << frame.wrapping_sub(self.decoded)) | 1;
         }
         self.decoded = frame;
     }
@@ -1511,5 +1513,17 @@ mod tests {
         assert!(drain(&mut v).is_empty());
         let c = v.take_counters();
         assert_eq!((c.nacks, c.recov, c.key_end, c.wait_us), (0, 0, 0, 0));
+    }
+    #[test]
+    fn gen3_feedback_caps_at_66_entries_within_1100_bytes() {
+        let mut v = Reassembler::default();
+        v.set_generation(3);
+        for f in 1..=80u32 {
+            let (_, ps) = packets(1, f, f == 1, 1, 0);
+            feed(&mut v, &ps, f as u64);
+        }
+        let fb = v.feedback(100_000).unwrap();
+        assert_eq!(fb[24], 66);
+        assert!(fb.len() <= 1100, "{}", fb.len());
     }
 }
