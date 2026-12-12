@@ -23,6 +23,8 @@ interface SessionLink {
     fun stats(): LongArray? = null
     fun readVideo(): ByteArray? = null
     fun videoCounters(): LongArray? = null
+    fun setVideoGeneration(generation: Int) {}
+    fun videoWaits(): LongArray? = null
     fun sendDatagram(bytes: ByteArray) {}
 }
 
@@ -76,6 +78,8 @@ class QuicLink private constructor(
     override fun stats(): LongArray = QuicNative.stats(handle)
     override fun readVideo(): ByteArray? = QuicNative.readVideo(handle)
     override fun videoCounters(): LongArray = QuicNative.videoCounters(handle)
+    override fun setVideoGeneration(generation: Int) = QuicNative.setVideoGeneration(handle, generation)
+    override fun videoWaits(): LongArray = QuicNative.videoWaits(handle)
     override fun sendDatagram(bytes: ByteArray) = QuicNative.sendDatagram(handle, bytes)
     override fun close() { if (closed.compareAndSet(false, true)) QuicNative.close(handle) }
 

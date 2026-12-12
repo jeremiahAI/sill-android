@@ -73,6 +73,7 @@ class Session(
             if (conn.isQuic && !quicGeneration.negotiated) {
                 quicGeneration.windowList(list.quic)
                 if (quicGeneration.value >= 2) {
+                    conn.setVideoGeneration(quicGeneration.value)
                     datagramVideo = true
                     Thread({ videoLoop() }, "sill-quic-video").apply { isDaemon = true; priority = Thread.MAX_PRIORITY }.start()
                 }
@@ -121,6 +122,7 @@ class Session(
     private val ages = ArrayList<Int>()
     private var lastFrameAt: Long? = null
     private var maxFrameGapMs = 0L
+    private val stall = StallMeter()
     private val rtts = ArrayList<Int>()
     /** The worst round trip of the last second that had a pong; 0 until one does. */
     @Volatile var worstRecentRttMs = 0
@@ -204,6 +206,7 @@ class Session(
             val now = SystemClock.elapsedRealtime()
             lastFrameAt?.let { maxFrameGapMs = maxOf(maxFrameGapMs, now - it) }
             lastFrameAt = now
+            stall.frame(now)
             frames++; ages.add(age)
         }
     }
@@ -332,6 +335,7 @@ class Session(
         if (ended.get()) return
         val stats: LinkStats
         val maxGap: Long
+        val stallMs: Long
         synchronized(lock) {
             val a = ages.sorted(); val r = rtts.sorted()
             stats = LinkStats(
@@ -343,11 +347,22 @@ class Session(
             )
             if (r.isNotEmpty()) worstRecentRttMs = r.last()
             maxGap = maxFrameGapMs; maxFrameGapMs = 0
+            stallMs = stall.second(SystemClock.elapsedRealtime())
             frames = 0; ages.clear(); rtts.clear()
         }
         lastStats = stats
         val video = if (datagramVideo) runCatching { conn.videoCounters() }.getOrNull() else null
-        if (video != null) Log.i("SillQuic", "video: completed ${video[0]} parity ${video[1]} lost ${video[2]} expected ${video[3]} received ${video[4]} maxGapMs $maxGap reports ${video[5]} fbBytes ${video[6]}")
+        if (video != null) {
+            val gen3 = if (video.size >= 11) " nacks ${video[7]} recov ${video[8]} keyEnd ${video[9]} waitMs ${video[10]}" else ""
+            Log.i("SillQuic", "video: completed ${video[0]} parity ${video[1]} lost ${video[2]} expected ${video[3]} received ${video[4]} maxGapMs $maxGap stallMs $stallMs reports ${video[5]} fbBytes ${video[6]}$gen3")
+        } else if (BuildConfig.DEBUG) {
+            // TEST ONLY: the same device-side stall measure on TCP or QUIC generation 1, for comparison.
+            Log.i("SillQuic", "video: ${transport.lowercase()} maxGapMs $maxGap stallMs $stallMs")
+        }
+        // TEST ONLY (debug builds): one line per generation 3 wait that ended.
+        if (BuildConfig.DEBUG && datagramVideo) runCatching { conn.videoWaits() }.getOrNull()?.let { w ->
+            for (i in 0 until w.size / 3) Log.i("SillQuic", "wait: loss ${w[3 * i]} ended ${if (w[3 * i + 1] == 1L) "recovery" else "keyframe"} after ${w[3 * i + 2]} ms")
+        }
         val loss = video?.let { if (it[3] == 0L) 0.0 else (100.0 * (it[3] - it[4]) / it[3]).coerceIn(0.0, 100.0) }
         val sound = runCatching(soundStats).getOrNull()
         sendJson(Kind.CLIENT_STATS, Payloads.clientStats(

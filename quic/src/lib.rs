@@ -629,10 +629,14 @@ pub extern "system" fn Java_me_saffer_sill_android_net_QuicNative_videoCounters(
             s.received as i64,
             s.reports as i64,
             s.fb_bytes as i64,
+            s.nacks as i64,
+            s.recov as i64,
+            s.key_end as i64,
+            (s.wait_us / 1000) as i64,
         ]
     });
     match result {
-        Ok(v) => match env.new_long_array(7).and_then(|a| {
+        Ok(v) => match env.new_long_array(v.len() as i32).and_then(|a| {
             env.set_long_array_region(&a, 0, &v)?;
             Ok(a)
         }) {
@@ -644,6 +648,53 @@ pub extern "system" fn Java_me_saffer_sill_android_net_QuicNative_videoCounters(
         },
         Err(e) => {
             fail(&mut env, e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// The negotiated generation (from the first window list); below 3 the reassembler is step 2's.
+#[no_mangle]
+pub extern "system" fn Java_me_saffer_sill_android_net_QuicNative_setVideoGeneration(
+    _: JNIEnv,
+    _: JClass,
+    id: jlong,
+    generation: jint,
+) {
+    if let Ok(l) = link(id) {
+        l.video.lock().unwrap().set_generation(generation.max(0) as u32);
+    }
+}
+
+/// Generation 3 waits that ended since the last call: [loss frame, 1 = recovery / 0 = keyframe,
+/// wait ms] per wait. TEST ONLY log line in Kotlin.
+#[no_mangle]
+pub extern "system" fn Java_me_saffer_sill_android_net_QuicNative_videoWaits(
+    mut env: JNIEnv,
+    _: JClass,
+    id: jlong,
+) -> jlongArray {
+    let v: Vec<i64> = match link(id) {
+        Ok(l) => l
+            .video
+            .lock()
+            .unwrap()
+            .take_wait_ends()
+            .into_iter()
+            .flat_map(|w| [w.loss as i64, i64::from(w.recovery), (w.wait_us / 1000) as i64])
+            .collect(),
+        Err(e) => {
+            fail(&mut env, e);
+            return std::ptr::null_mut();
+        }
+    };
+    match env.new_long_array(v.len() as i32).and_then(|a| {
+        env.set_long_array_region(&a, 0, &v)?;
+        Ok(a)
+    }) {
+        Ok(a) => a.into_raw(),
+        Err(e) => {
+            fail(&mut env, e.to_string());
             std::ptr::null_mut()
         }
     }

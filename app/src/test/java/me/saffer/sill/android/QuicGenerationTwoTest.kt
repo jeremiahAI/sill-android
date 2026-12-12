@@ -17,13 +17,19 @@ class QuicGenerationTwoTest {
         return List(count) { ByteArray(b.short.toInt() and 65535).also { b.get(it) } }.also { assertFalse(b.hasRemaining()) }
     }
     @Test fun generationDefaultsOverrideAndFirstWindowListOnly() {
-        assertEquals(2, QuicGeneration.advertised(null))
+        assertEquals(3, QuicGeneration.advertised(null))
         assertEquals(1, QuicGeneration.advertised(1))
-        assertEquals(2, QuicGeneration.advertised(0))
+        assertEquals(2, QuicGeneration.advertised(2))
+        assertEquals(3, QuicGeneration.advertised(3))
+        assertEquals(3, QuicGeneration.advertised(0))
+        assertEquals(3, QuicGeneration.advertised(4))
         val g = QuicGeneration()
         assertEquals(1, g.value); assertFalse(g.negotiated)
         g.windowList(2); assertEquals(2, g.value); assertTrue(g.negotiated)
         g.windowList(1); assertEquals(2, g.value)
+        val three = QuicGeneration(); three.windowList(3); assertEquals(3, three.value)
+        val lowered = QuicGeneration(2); lowered.windowList(3); assertEquals(2, lowered.value)
+        assertEquals(3, JSONObject(Payloads.hello("v", "1", "device", quic = QuicGeneration.advertised(null))).getInt("quic"))
         for (offer in listOf(null, 1)) {
             val old = QuicGeneration(); old.windowList(offer); old.windowList(2); assertEquals(1, old.value)
         }

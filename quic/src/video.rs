@@ -324,6 +324,21 @@ pub struct Counters {
     pub received: u64,
     pub reports: u64,
     pub fb_bytes: u64,
+    /// Generation 3: losses that started a wait.
+    pub nacks: u64,
+    /// Generation 3: recovery frames handed on to end a wait.
+    pub recov: u64,
+    /// Generation 3: waits ended by a keyframe.
+    pub key_end: u64,
+    /// Generation 3: sum of wait time, loss to resume (µs).
+    pub wait_us: u64,
+}
+/// A generation 3 wait that ended (TEST ONLY log line in Kotlin).
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub struct WaitEnd {
+    pub loss: u32,
+    pub recovery: bool,
+    pub wait_us: u64,
 }
 #[derive(Debug, PartialEq)]
 pub enum Event {
@@ -390,8 +405,20 @@ pub struct Reassembler {
     last_datagram_us: Option<u64>,
     last_report_us: Option<u64>,
     completed_since_report: bool,
+    gen3: bool,
+    decoded: u32,
+    decoded_bitmap: u32,
+    decoded_set: VecDeque<u32>,
+    nack: Option<u32>,
+    wait: Option<(u64, u32)>,
+    report_now: bool,
+    wait_ends: VecDeque<WaitEnd>,
 }
 impl Reassembler {
+    /// The negotiated QUIC generation; below 3 the reassembler is step 2's, byte for byte.
+    pub fn set_generation(&mut self, generation: u32) {
+        self.gen3 = generation >= 3;
+    }
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn push(&mut self, bytes: &[u8], now_ms: u64) {
         self.push_us(bytes, now_ms.saturating_mul(1000));
@@ -423,6 +450,11 @@ impl Reassembler {
             self.completed_bitmap = 0;
             self.fb_entries.clear();
             self.completed_since_report = false;
+            self.decoded = 0;
+            self.decoded_bitmap = 0;
+            self.decoded_set.clear();
+            // Frame numbers are per epoch; a wait carries on until the new epoch's keyframe.
+            self.nack = None;
         }
         self.first_datagram_us.get_or_insert(now_us);
         self.last_datagram_us = Some(now_us);
@@ -574,6 +606,9 @@ impl Reassembler {
             .take_while(|&id| (id as u64) < until)
             .collect();
         let mut lost = until - self.next;
+        let first_lost = (self.next..until)
+            .find(|&id| !self.frames.get(&(id as u32)).is_some_and(|f| f.complete.is_some()))
+            .map(|id| id as u32);
         for id in ids {
             let f = self.frames.remove(&id).unwrap();
             if f.complete.is_some() {
@@ -585,7 +620,21 @@ impl Reassembler {
         if lost != 0 {
             self.counters.lost += lost;
             self.waiting = true;
-            if request && (!self.epoch_startup || now_us >= self.request_at) {
+            if self.gen3 {
+                // Generation 3: nack at once; kind 44 only 500 ms on (advance_us), then every 500 ms.
+                if request && self.nack.is_none() {
+                    let first = first_lost.unwrap_or(self.next as u32);
+                    self.nack = Some(first);
+                    self.report_now = true;
+                    if self.wait.is_none() {
+                        self.counters.nacks += 1;
+                        self.wait = Some((now_us, first));
+                        if !self.epoch_startup {
+                            self.request_at = now_us + RETRY_US;
+                        }
+                    }
+                }
+            } else if request && (!self.epoch_startup || now_us >= self.request_at) {
                 self.events.push_back(Event::Loss);
                 self.request_at = now_us + RETRY_US;
             }
@@ -603,24 +652,34 @@ impl Reassembler {
                 .filter(|f| f.complete.is_some())
             {
                 let key = f.key;
-                let f = self.frames.remove(&(self.next as u32)).unwrap();
-                self.account(self.next as u32, &f, now_us);
+                let id = self.next as u32;
+                let f = self.frames.remove(&id).unwrap();
+                self.account(id, &f, now_us);
                 self.next += 1;
-                if key {
+                let unit = f.unit();
+                if self.waiting && (key || self.accepts_recovery(&f, &unit)) {
                     self.waiting = false;
-                    self.epoch_startup = false;
+                    if key {
+                        self.epoch_startup = false;
+                    }
+                    self.end_wait(!key, now_us);
                 }
                 if !self.waiting {
-                    self.events.push_back(Event::Frame(f.unit()));
+                    self.note_decoded(id);
+                    self.events.push_back(Event::Frame(unit));
                 }
                 continue;
             }
-            if let Some((&id, _)) = self
-                .frames
-                .iter()
-                .find(|(_, f)| f.key && f.complete.is_some())
-            {
-                // A complete keyframe already satisfies recovery: don't request another.
+            if let Some((&id, _)) = self.frames.iter().find(|(_, f)| {
+                f.complete.is_some()
+                    && (f.key
+                        || (self.waiting
+                            && self.gen3
+                            && f.flags & 2 != 0
+                            && self.accepts_recovery(f, &f.unit())))
+            }) {
+                // A complete keyframe (or, waiting in generation 3, an acceptable recovery
+                // frame) already satisfies recovery: don't request another.
                 self.abandon_before(id as u64, now_us, false);
                 continue;
             }
@@ -682,15 +741,19 @@ impl Reassembler {
         let entries = std::mem::take(&mut self.fb_entries);
         let skip = entries.len().saturating_sub(MAX_FEEDBACK_ENTRIES);
         let count = entries.len() - skip;
-        let mut out = Vec::with_capacity(25 + count * 16);
+        let mut out = Vec::with_capacity(33 + count * 16);
         out.push(2);
-        out.push(1);
+        out.push(if self.gen3 { 2 } else { 1 });
         out.extend(self.fb_seq.to_be_bytes());
         out.extend(self.epoch.unwrap_or(0).to_be_bytes());
         out.extend(self.highest.to_be_bytes());
         out.extend(self.completed.to_be_bytes());
         out.extend(self.completed_bitmap.to_be_bytes());
-        out.extend(0xFFFF_FFFFu32.to_be_bytes());
+        let nack = match self.nack {
+            Some(f) if self.gen3 && self.waiting => f,
+            _ => 0xFFFF_FFFF,
+        };
+        out.extend(nack.to_be_bytes());
         out.extend(loss_permille.to_be_bytes());
         out.push(count as u8);
         for (frame, e) in entries.into_iter().skip(skip) {
@@ -700,6 +763,11 @@ impl Reassembler {
             out.extend(e.received.to_be_bytes());
             out.extend(e.expected.to_be_bytes());
         }
+        if self.gen3 {
+            out.extend(self.decoded.to_be_bytes());
+            out.extend(self.decoded_bitmap.to_be_bytes());
+        }
+        self.report_now = false;
         debug_assert!(out.len() <= 1100);
         self.counters.reports += 1;
         self.counters.fb_bytes += out.len() as u64;
@@ -712,7 +780,7 @@ impl Reassembler {
         if now_us.saturating_sub(last) >= SILENCE_US {
             return None;
         }
-        let due = match self.last_report_us {
+        let due = (self.gen3 && self.report_now) || match self.last_report_us {
             Some(prev) => {
                 let elapsed = now_us.saturating_sub(prev);
                 elapsed >= REPORT_INTERVAL_US
@@ -730,6 +798,52 @@ impl Reassembler {
         } else {
             None
         }
+    }
+    /// Generation 3: a recovery frame (flags bit1) whose unit `ref` (bytes 4..8) is a frame
+    /// handed on in this epoch.
+    fn accepts_recovery(&self, f: &Frame, unit: &[u8]) -> bool {
+        self.gen3
+            && f.flags & 2 != 0
+            && unit.len() >= 8
+            && self
+                .decoded_set
+                .contains(&u32::from_be_bytes(unit[4..8].try_into().unwrap()))
+    }
+    fn end_wait(&mut self, recovery: bool, now_us: u64) {
+        self.nack = None;
+        let Some((since, loss)) = self.wait.take() else {
+            return;
+        };
+        let wait_us = now_us.saturating_sub(since);
+        if recovery {
+            self.counters.recov += 1;
+        } else {
+            self.counters.key_end += 1;
+        }
+        self.counters.wait_us += wait_us;
+        if self.wait_ends.len() >= 32 {
+            self.wait_ends.pop_front();
+        }
+        self.wait_ends.push_back(WaitEnd {
+            loss,
+            recovery,
+            wait_us,
+        });
+    }
+    fn note_decoded(&mut self, frame: u32) {
+        if self.decoded_set.len() >= 64 {
+            self.decoded_set.pop_front();
+        }
+        self.decoded_set.push_back(frame);
+        if self.decoded == 0 || frame > self.decoded.wrapping_add(31) {
+            self.decoded_bitmap = 1;
+        } else {
+            self.decoded_bitmap = (self.decoded_bitmap << (frame - self.decoded)) | 1;
+        }
+        self.decoded = frame;
+    }
+    pub fn take_wait_ends(&mut self) -> Vec<WaitEnd> {
+        self.wait_ends.drain(..).collect()
     }
     pub fn pop(&mut self) -> Option<Event> {
         self.events.pop_front()
@@ -1221,5 +1335,181 @@ mod tests {
         let fb = v.feedback(13_000).unwrap();
         assert_eq!(u16::from_be_bytes(fb[37..39].try_into().unwrap()), 3);
         assert_eq!(u16::from_be_bytes(fb[39..41].try_into().unwrap()), 3);
+    }
+
+    /// One datagram, one unit: token = frame, then `ref`, then a few message bytes.
+    fn unit_packet(epoch: u16, frame: u32, flags: u8, reference: u32) -> (Vec<u8>, Vec<u8>) {
+        let mut unit = frame.to_be_bytes().to_vec();
+        unit.extend(reference.to_be_bytes());
+        unit.extend([9, 8, 7]);
+        let mut v = vec![1, flags];
+        v.extend(epoch.to_be_bytes());
+        v.extend(frame.to_be_bytes());
+        v.extend(0u16.to_be_bytes());
+        v.extend(1u16.to_be_bytes());
+        v.extend([0, 0]);
+        v.extend((unit.len() as u16).to_be_bytes());
+        v.extend(123u32.to_be_bytes());
+        v.extend(&unit);
+        (unit, v)
+    }
+    fn gen3() -> Reassembler {
+        let mut v = Reassembler::default();
+        v.set_generation(3);
+        v
+    }
+    fn nack_of(fb: &[u8]) -> u32 {
+        u32::from_be_bytes(fb[18..22].try_into().unwrap())
+    }
+    fn trailer(fb: &[u8]) -> (u32, u32) {
+        let n = fb.len();
+        (
+            u32::from_be_bytes(fb[n - 8..n - 4].try_into().unwrap()),
+            u32::from_be_bytes(fb[n - 4..].try_into().unwrap()),
+        )
+    }
+    /// Frames 1 (key) and 2 handed on; 3 lost (half arrives), 4 complete at 10 ms; the
+    /// 20 ms rule abandons 3 at 30 ms.
+    fn gen3_loss_at_frame_3(v: &mut Reassembler) {
+        let (u1, p1) = unit_packet(1, 1, 1, 0xFFFF_FFFF);
+        let (u2, p2) = unit_packet(1, 2, 0, 0xFFFF_FFFF);
+        v.push(&p1, 0);
+        v.push(&p2, 1);
+        assert_eq!(drain(v), vec![Event::Frame(u1), Event::Frame(u2)]);
+        v.push(&packets(1, 3, false, 2, 0).1[0], 2);
+        v.push(&unit_packet(1, 4, 0, 0xFFFF_FFFF).1, 10);
+        v.advance(29);
+        assert!(drain(v).is_empty());
+    }
+    #[test]
+    fn feedback_v2_exact_contract_vector() {
+        let mut v = gen3();
+        v.epoch = Some(3);
+        v.last_datagram_us = Some(0);
+        v.fb_seq = 1;
+        v.highest = 45;
+        v.completed = 45;
+        v.completed_bitmap = 3;
+        v.waiting = true;
+        v.nack = Some(43);
+        v.decoded = 42;
+        v.decoded_bitmap = 7;
+        let fb = v.feedback(1000).unwrap();
+        assert_eq!(fb.len(), 33);
+        assert_eq!(
+            hex(&fb),
+            "020200020003".to_owned() + "0000002d0000002d000000030000002b0000000000002a00000007"
+        );
+    }
+    #[test]
+    fn gen3_nack_set_at_once_repeats_and_clears_on_recovery() {
+        let mut v = gen3();
+        gen3_loss_at_frame_3(&mut v);
+        let before = v.feedback(25_000).unwrap();
+        assert_eq!((before[1], nack_of(&before)), (2, 0xFFFF_FFFF));
+        assert_eq!(trailer(&before), (2, 3));
+        v.advance(30);
+        // No kind 44 at the loss in generation 3; the report goes out at once (5 ms after the last).
+        assert!(drain(&mut v).is_empty());
+        let fb = v.maybe_feedback(30_000).unwrap();
+        assert_eq!(nack_of(&fb), 3);
+        assert!(v.maybe_feedback(31_000).is_none());
+        let fb = v.maybe_feedback(80_000).unwrap();
+        assert_eq!(nack_of(&fb), 3);
+        assert_eq!(trailer(&fb), (2, 3));
+        // Frame 5: a recovery frame from frame 2, which was handed on.
+        let (u5, p5) = unit_packet(1, 5, 2, 2);
+        v.push(&p5, 90);
+        assert_eq!(drain(&mut v), vec![Event::Frame(u5)]);
+        let fb = v.feedback(100_000).unwrap();
+        assert_eq!(nack_of(&fb), 0xFFFF_FFFF);
+        assert_eq!(trailer(&fb), (5, 0b11001));
+        let (u6, p6) = unit_packet(1, 6, 0, 0xFFFF_FFFF);
+        v.push(&p6, 100);
+        assert_eq!(drain(&mut v), vec![Event::Frame(u6)]);
+        let c = v.take_counters();
+        assert_eq!((c.nacks, c.recov, c.key_end, c.wait_us), (1, 1, 0, 60_000));
+        assert_eq!(
+            v.take_wait_ends(),
+            vec![WaitEnd {
+                loss: 3,
+                recovery: true,
+                wait_us: 60_000
+            }]
+        );
+    }
+    #[test]
+    fn gen3_recovery_with_unknown_ref_keeps_waiting_and_keyframe_ends_it() {
+        let mut v = gen3();
+        gen3_loss_at_frame_3(&mut v);
+        v.advance(30);
+        v.push(&unit_packet(1, 5, 2, 4).1, 40); // frame 4 was never handed on
+        v.push(&unit_packet(1, 6, 2, 99).1, 41);
+        assert!(drain(&mut v).is_empty());
+        assert_eq!(nack_of(&v.feedback(50_000).unwrap()), 3);
+        let (u7, p7) = unit_packet(1, 7, 1, 0xFFFF_FFFF);
+        v.push(&p7, 130);
+        assert_eq!(drain(&mut v), vec![Event::Frame(u7)]);
+        assert_eq!(nack_of(&v.feedback(140_000).unwrap()), 0xFFFF_FFFF);
+        let c = v.take_counters();
+        assert_eq!((c.nacks, c.recov, c.key_end, c.wait_us), (1, 0, 1, 100_000));
+        assert!(!v.take_wait_ends()[0].recovery);
+    }
+    #[test]
+    fn gen3_recovery_frame_while_not_waiting_is_a_delta() {
+        let mut v = gen3();
+        let (u1, p1) = unit_packet(1, 1, 1, 0xFFFF_FFFF);
+        let (u2, p2) = unit_packet(1, 2, 2, 77);
+        v.push(&p1, 0);
+        v.push(&p2, 1);
+        assert_eq!(drain(&mut v), vec![Event::Frame(u1), Event::Frame(u2)]);
+        assert_eq!(v.take_counters().recov, 0);
+    }
+    #[test]
+    fn gen3_recovery_ref_must_be_from_this_epoch() {
+        let mut v = gen3();
+        let (u1, p1) = unit_packet(1, 1, 1, 0xFFFF_FFFF);
+        v.push(&p1, 0);
+        assert_eq!(drain(&mut v), vec![Event::Frame(u1)]);
+        // Epoch 2 starts waiting for its keyframe; a recovery from epoch 1's frame 1 is refused.
+        v.push(&unit_packet(2, 1, 2, 1).1, 10);
+        assert!(drain(&mut v).is_empty());
+    }
+    #[test]
+    fn gen3_kind_44_only_after_500ms_then_every_500ms() {
+        let mut v = gen3();
+        gen3_loss_at_frame_3(&mut v);
+        v.advance(30);
+        assert!(drain(&mut v).is_empty());
+        v.advance(529);
+        assert!(drain(&mut v).is_empty());
+        v.advance(530);
+        assert_eq!(drain(&mut v), vec![Event::Loss]);
+        v.advance(1029);
+        assert!(drain(&mut v).is_empty());
+        v.advance(1030);
+        assert_eq!(drain(&mut v), vec![Event::Loss]);
+        // A second loss while waiting changes neither the nack nor the retry clock.
+        v.push(&packets(1, 5, false, 2, 0).1[0], 1031);
+        v.push(&unit_packet(1, 6, 0, 0xFFFF_FFFF).1, 1032);
+        v.advance(1060);
+        assert!(drain(&mut v).is_empty());
+        assert_eq!(nack_of(&v.feedback(1_070_000).unwrap()), 3);
+        assert_eq!(v.take_counters().nacks, 1);
+    }
+    #[test]
+    fn gen2_report_stays_version_1_and_ignores_recovery_frames() {
+        let mut v = Reassembler::default();
+        v.set_generation(2);
+        gen3_loss_at_frame_3(&mut v);
+        v.advance(30);
+        assert_eq!(drain(&mut v), vec![Event::Loss]);
+        let fb = v.feedback(31_000).unwrap();
+        assert_eq!((fb[1], nack_of(&fb), fb[24] as usize), (1, 0xFFFF_FFFF, 4));
+        assert_eq!(fb.len(), 25 + 4 * 16);
+        v.push(&unit_packet(1, 5, 2, 2).1, 40);
+        assert!(drain(&mut v).is_empty());
+        let c = v.take_counters();
+        assert_eq!((c.nacks, c.recov, c.key_end, c.wait_us), (0, 0, 0, 0));
     }
 }

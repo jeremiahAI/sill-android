@@ -41,6 +41,10 @@ object QuicNative {
     @JvmStatic external fun readVideo(handle: Long): ByteArray?
     /** Completed, rebuilt by parity, lost, data expected, data received, feedback reports, feedback bytes; resets the interval. */
     @JvmStatic external fun videoCounters(handle: Long): LongArray
+    /** The negotiated generation; 3 turns on nacks, the version 2 report and recovery frames. */
+    @JvmStatic external fun setVideoGeneration(handle: Long, generation: Int)
+    /** Generation 3 waits ended since the last call: [loss frame, 1 recovery / 0 keyframe, wait ms] each. */
+    @JvmStatic external fun videoWaits(handle: Long): LongArray
     @JvmStatic external fun sendDatagram(handle: Long, bytes: ByteArray)
     @JvmStatic external fun releaseStream(handle: Long, stream: Long)
     @JvmStatic external fun close(handle: Long)

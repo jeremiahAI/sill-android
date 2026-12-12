@@ -13,7 +13,9 @@ class QuicGeneration(val advertised: Int = advertised(null)) {
         negotiated = true
     }
     companion object {
-        fun advertised(testExtra: Int?): Int = if (testExtra == 1) 1 else QuicChannels.GENERATION
+        /** The test extra lowers the generation (1, 2 or 3) so each step can be measured on one build. */
+        fun advertised(testExtra: Int?): Int =
+            if (testExtra != null && testExtra in 1..QuicChannels.GENERATION) testExtra else QuicChannels.GENERATION
     }
 }
 
