@@ -183,6 +183,8 @@ class TrackpadView(context: Context, private val client: SillClient) : View(cont
                     endPinch()
                     silent = true
                 }
+                // A third finger before the two decided: not a pinch, the stroke goes on as before.
+                if (e.pointerCount > 2 && pinch.kind == PadPinch.Kind.UNDECIDED) pinch.end()
                 if (e.pointerCount == 2 && zoomState != null && !twoFingerScroll && !silent) {
                     pairA = e.getPointerId(0); pairB = e.getPointerId(1)
                     pinch.begin(Pt(e.getX(0).toDouble(), e.getY(0).toDouble()), Pt(e.getX(1).toDouble(), e.getY(1).toDouble()))
