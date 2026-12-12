@@ -90,6 +90,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -227,13 +228,13 @@ fun StreamScreen(client: SillClient) {
                 Spacer(Modifier.height(foldHeight ?: 0.dp))
                 LandscapeBar(bar)
                 KeyRow(client, latch, full = true, onKeyboard = { toggleKeyboard() }, keyboardUp = keyboardWanted || imeVisible, modifier = trackKeyRow)
-                Trackpad(client, latch, Modifier.weight(1f).fillMaxWidth().padding(8.dp), span = null)
+                Trackpad(client, latch, zoom, Modifier.weight(1f).fillMaxWidth().padding(8.dp), span = null)
             }
             wide -> Column(Modifier.fillMaxSize().navigationBarsPadding()) {
                 StreamPicture(client, Modifier.weight(1f).fillMaxWidth().padding(8.dp), onTouched = closePanel, chipShown = overlay == Overlay.NONE, zoom = zoom, composing = sink?.composingText)
                 LandscapeBar(bar)
                 KeyRow(client, latch, full = true, onKeyboard = { toggleKeyboard() }, keyboardUp = keyboardWanted || imeVisible, modifier = trackKeyRow)
-                Trackpad(client, latch, Modifier.weight(1f).fillMaxWidth().padding(8.dp), span = null)
+                Trackpad(client, latch, zoom, Modifier.weight(1f).fillMaxWidth().padding(8.dp), span = null)
             }
             larger -> Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout).navigationBarsPadding()) {
                 // Larger Picture (PhonePortraitLayout): no thumbnails' row; the picture takes every point
@@ -243,7 +244,7 @@ fun StreamScreen(client: SillClient) {
                 PhoneButtons(bar, withMenus = true)
                 KeyRow(client, latch, full = false, onKeyboard = { toggleKeyboard() }, keyboardUp = keyboardWanted || imeVisible, modifier = trackKeyRow)
                 BoxWithConstraints(Modifier.height(keyboardHeight).fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 16.dp)) {
-                    Trackpad(client, latch, Modifier.fillMaxSize(), span = maxWidth / pictureShape(client))
+                    Trackpad(client, latch, zoom, Modifier.fillMaxSize(), span = maxWidth / pictureShape(client))
                 }
             }
             else -> Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout).navigationBarsPadding()) {
@@ -254,7 +255,7 @@ fun StreamScreen(client: SillClient) {
                 KeyRow(client, latch, full = false, onKeyboard = { toggleKeyboard() }, keyboardUp = keyboardWanted || imeVisible, modifier = trackKeyRow)
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 16.dp)) {
                     // A phone's pad measures vertical motion against its width ÷ 1.6, as the picture is.
-                    Trackpad(client, latch, Modifier.fillMaxSize(), span = maxWidth / 1.6f)
+                    Trackpad(client, latch, zoom, Modifier.fillMaxSize(), span = maxWidth / 1.6f)
                 }
             }
         }
@@ -619,7 +620,7 @@ private fun RowScope.CapIcon(icon: ImageVector, description: String, lit: Boolea
 }
 
 @Composable
-private fun Trackpad(client: SillClient, latch: Latch, modifier: Modifier, span: Dp?) {
+private fun Trackpad(client: SillClient, latch: Latch, zoom: StreamZoomState, modifier: Modifier, span: Dp?) {
     val density = androidx.compose.ui.platform.LocalDensity.current
     AndroidView(
         factory = { ctx -> TrackpadView(ctx, client) },
@@ -627,6 +628,9 @@ private fun Trackpad(client: SillClient, latch: Latch, modifier: Modifier, span:
             v.verticalSpan = span?.let { with(density) { it.toPx() } }
             v.latched = { latch.mods }
             v.spendLatch = { latch.spend() }
+            // A pinch on the pad zooms the picture above it, about the pointer (TrackpadView).
+            v.zoomState = zoom
+            v.pictureRect = { zoom.zoom.let { z -> fitRect(IntSize(z.paneW.toInt(), z.paneH.toInt()), client.videoSize) } }
         },
         modifier = modifier.clip(RoundedCornerShape(18.dp)).background(Color(0xFF16171A)),
     )
