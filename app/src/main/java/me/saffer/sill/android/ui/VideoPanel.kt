@@ -19,6 +19,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -37,11 +39,14 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlin.math.exp
+import kotlin.math.roundToInt
+import kotlinx.coroutines.flow.collectLatest
 import me.saffer.sill.android.client.SillClient
 import me.saffer.sill.android.ui.input.DirectTouchView
 import me.saffer.sill.android.ui.input.Pt
 import me.saffer.sill.android.ui.input.StreamZoomState
-import kotlin.math.roundToInt
+import me.saffer.sill.android.ui.input.followMargin
 
 /** The video aspect-fit into the panel, centred, in pixels. */
 fun fitRect(panel: IntSize, video: Pair<Int, Int>?): RectF? {
@@ -80,6 +85,27 @@ fun VideoPanel(
     // Another source, whoever picked it: the whole picture again.
     val streaming = client.active
     LaunchedEffect(streaming) { zoom.follow(streaming) }
+    // The Mac's own pointer moving (not this device's): a zoomed picture glides to keep it in view, as a
+    // remote desktop's does. A new move restarts the glide from wherever it got to.
+    LaunchedEffect(zoom, rect) {
+        val r = rect ?: return@LaunchedEffect
+        snapshotFlow { if (client.pointerHere) null else client.macPointer }.collectLatest { at ->
+            at ?: return@collectLatest
+            val p = Pt((r.left + at.x * r.width()).toDouble(), (r.top + at.y * r.height()).toDouble())
+            var last = 0L
+            while (true) {
+                val now = withFrameNanos { it }
+                val dt = if (last == 0L) 1.0 / 60 else (now - last) / 1e9
+                last = now
+                val z = zoom.zoom
+                if (!z.isZoomed) break
+                val target = z.keepingInView(p, followMargin(z.paneW, z.paneH, density.density), z.paneW, z.paneH)
+                if (target == z) break
+                // Eased: about 0.1 s to close most of the way, whatever the frame rate.
+                zoom.set(z.toward(target, 1 - exp(-dt / 0.1)))
+            }
+        }
+    }
     Box(
         modifier.clipToBounds().onSizeChanged { size ->
             panel = size

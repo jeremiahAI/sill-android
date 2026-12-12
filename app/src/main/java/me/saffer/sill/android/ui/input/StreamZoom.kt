@@ -8,6 +8,12 @@ import kotlin.math.min
 // Pinch to zoom on the stream picture (iOSClient/StreamZoom.swift, issue #65). Pure: no Android types,
 // unit tested on the JVM. Units are the pane's pixels.
 
+/**
+ * How far inside its pane's edges a zoomed picture keeps the pointer (StreamZoom.keepingInView): 48 dp,
+ * or a sixth of a small pane's shorter side. `density` is pixels per dp.
+ */
+fun followMargin(w: Double, h: Double, density: Float): Double = min(48.0 * density, min(w, h) / 6)
+
 /** A point in the picture's pane. */
 data class Pt(val x: Double, val y: Double)
 
@@ -105,6 +111,31 @@ data class StreamZoom(
     fun unzoomedDelta(dx: Double, dy: Double): Pt {
         val s = max(MIN_SCALE, scale)
         return Pt(dx / s, dy / s)
+    }
+
+    /**
+     * A point of the picture at 1× (`p`, the pointer) kept at least `margin` inside the pane's edges, as
+     * far as the zoom allows: the least move of the offset, so the picture follows the pointer as Screen
+     * Sharing's does. The whole picture is left as it is.
+     */
+    fun keepingInView(p: Pt, margin: Double, w: Double, h: Double): StreamZoom {
+        if (!isZoomed || w <= 0 || h <= 0) return this
+        val shown = zoomed(p, w, h)
+        val mx = min(margin, w / 2); val my = min(margin, h / 2)
+        val dx = when { shown.x < mx -> mx - shown.x; shown.x > w - mx -> (w - mx) - shown.x; else -> 0.0 }
+        val dy = when { shown.y < my -> my - shown.y; shown.y > h - my -> (h - my) - shown.y; else -> 0.0 }
+        if (dx == 0.0 && dy == 0.0) return this
+        val maxX = w * (scale - 1) / 2
+        val maxY = h * (scale - 1) / 2
+        return copy(offsetX = (offsetX + dx).coerceIn(-maxX, maxX), offsetY = (offsetY + dy).coerceIn(-maxY, maxY), paneW = w, paneH = h)
+    }
+
+    /** A glide's step: the offset `k` (0–1) of the way to `target`'s, there once within half a pixel. */
+    fun toward(target: StreamZoom, k: Double): StreamZoom {
+        val x = offsetX + (target.offsetX - offsetX) * k
+        val y = offsetY + (target.offsetY - offsetY) * k
+        if (abs(target.offsetX - x) < 0.5 && abs(target.offsetY - y) < 0.5) return copy(offsetX = target.offsetX, offsetY = target.offsetY)
+        return copy(offsetX = x, offsetY = y)
     }
 
     companion object {
@@ -279,5 +310,43 @@ class ZoomStroke(private val pinchTravel: Double = 12.0, private val minSpacing:
 
         fun distance(a: Pt, b: Pt): Double = hypot(a.x - b.x, a.y - b.y)
         fun midpoint(a: Pt, b: Pt): Pt = Pt((a.x + b.x) / 2, (a.y + b.y) / 2)
+    }
+}
+
+/**
+ * Two fingers on the trackpad (TrackpadView): a pinch zooms the picture about the Mac's pointer, a
+ * scroll scrolls the Mac, decided once per stroke by ZoomStroke's rule: their spacing changing by
+ * [pinchTravel] more than their midpoint moved is a pinch; their midpoint moving [scrollTravel] first is
+ * a scroll. A pinch catches up from where the fingers landed. Pixels of the pad.
+ */
+class PadPinch(private val pinchTravel: Double, private val scrollTravel: Double, private val minSpacing: Double = 1.0) {
+    enum class Kind { NONE, UNDECIDED, PINCH, SCROLL }
+
+    var kind = Kind.NONE
+        private set
+    private var from = listOf<Pt>()
+    private var last = listOf<Pt>()
+
+    /** Two fingers are down, at `a` and `b`. */
+    fun begin(a: Pt, b: Pt) { kind = Kind.UNDECIDED; from = listOf(a, b); last = from }
+
+    /** The stroke is over, or is no longer two fingers'. */
+    fun end() { kind = Kind.NONE; from = listOf(); last = listOf() }
+
+    /** The two fingers moved: the zoom factor of this step while they pinch, else null. */
+    fun moved(a: Pt, b: Pt): Double? {
+        if (kind == Kind.UNDECIDED) {
+            val (spacing, travel) = ZoomStroke.change(from, listOf(a, b))
+            kind = when {
+                spacing >= pinchTravel && spacing > travel -> Kind.PINCH
+                travel >= scrollTravel -> Kind.SCROLL
+                else -> return null
+            }
+        }
+        if (kind != Kind.PINCH) return null
+        val was = ZoomStroke.distance(last[0], last[1]); val now = ZoomStroke.distance(a, b)
+        last = listOf(a, b)
+        if (was < minSpacing || now < minSpacing) return null
+        return now / was
     }
 }

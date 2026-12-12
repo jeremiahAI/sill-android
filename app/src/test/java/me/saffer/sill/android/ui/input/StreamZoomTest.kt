@@ -303,4 +303,37 @@ class StreamZoomTest {
         s.follow("window 7")
         assertFalse("another source: the whole picture", s.zoom.isZoomed)
     }
+
+    @Test fun followKeepsThePointerInView() {
+        val w = 400.0; val h = 300.0
+        assertEquals("the whole picture never moves", StreamZoom(), StreamZoom().keepingInView(Pt(399.0, 1.0), 40.0, w, h))
+        val z = zoomed(2.0, Pt(200.0, 150.0), w, h)
+        assertEquals("a pointer well inside: no move", z, z.keepingInView(Pt(200.0, 150.0), 40.0, w, h))
+        // At 2× about the middle, picture x 290 shows at 380: 20 px past the 40 px margin on the right.
+        val f = z.keepingInView(Pt(290.0, 150.0), 40.0, w, h)
+        assertTrue("moved just enough", near(f.zoomed(Pt(290.0, 150.0), w, h).x, 360.0) && near(f.offsetX, -20.0) && near(f.offsetY, 0.0))
+        val corner = z.keepingInView(Pt(400.0, 300.0), 40.0, w, h)
+        assertTrue("held to the picture's edges", near(corner.offsetX, -200.0) && near(corner.offsetY, -150.0) && covers(corner, w, h))
+        var g = z
+        repeat(60) { g = g.toward(f, 0.15) }
+        assertEquals("a glide arrives", f, g)
+        val half = z.toward(f, 0.5)
+        assertTrue("and goes part of the way each step", near(half.offsetX, -10.0))
+    }
+
+    @Test fun padPinchOrScroll() {
+        val p = PadPinch(pinchTravel = 12.0, scrollTravel = 10.0)
+        p.begin(Pt(100.0, 100.0), Pt(200.0, 100.0))
+        assertEquals("too little to say", null, p.moved(Pt(97.0, 100.0), Pt(203.0, 100.0)))
+        assertEquals(PadPinch.Kind.UNDECIDED, p.kind)
+        val f = p.moved(Pt(90.0, 100.0), Pt(210.0, 100.0))
+        assertEquals("spreading pinches, caught up from where they landed", PadPinch.Kind.PINCH, p.kind)
+        assertEquals(1.2, f!!, 0.001)
+        assertEquals("and keeps pinching", 0.5, p.moved(Pt(120.0, 100.0), Pt(180.0, 100.0))!!, 0.001)
+        p.end()
+        p.begin(Pt(100.0, 100.0), Pt(200.0, 100.0))
+        assertEquals(null, p.moved(Pt(100.0, 115.0), Pt(200.0, 115.0)))
+        assertEquals("sliding together scrolls", PadPinch.Kind.SCROLL, p.kind)
+        assertEquals("a scroll never turns into a pinch", null, p.moved(Pt(50.0, 115.0), Pt(250.0, 115.0)))
+    }
 }

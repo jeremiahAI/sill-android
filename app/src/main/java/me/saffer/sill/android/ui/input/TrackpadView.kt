@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -24,6 +25,10 @@ import kotlin.math.hypot
  * or four make a Mac gesture. The pad keeps its own cursor in frame fractions and sends absolute moves.
  * The latched modifiers of the key row wrap a click or a drag. Reverse Scrolling turns the two-finger
  * scroll and its coast around (ScrollDirection's pad), read as each scroll begins.
+ *
+ * Two fingers that pinch rather than slide zoom the picture above, about the Mac's pointer, and send
+ * nothing ([PadPinch]). While the picture is zoomed the pad's pointer keeps its speed on screen (its
+ * travel is undone by the zoom), and the picture follows it as it nears an edge.
  */
 @SuppressLint("ViewConstructor")
 class TrackpadView(context: Context, private val client: SillClient) : View(context) {
@@ -32,6 +37,10 @@ class TrackpadView(context: Context, private val client: SillClient) : View(cont
     /** The key row's latched modifiers, spent by one click or drag. */
     var latched: () -> Long = { 0L }
     var spendLatch: () -> Unit = {}
+    /** The picture's zoom, the stream screen's; null: two fingers only scroll. */
+    var zoomState: StreamZoomState? = null
+    /** Where the picture is drawn at 1× in its pane (VideoPanel's fitRect), for the pointer's place in it. */
+    var pictureRect: () -> RectF? = { null }
 
     private val density = resources.displayMetrics.density
     private val slop = 2f * density
@@ -54,6 +63,9 @@ class TrackpadView(context: Context, private val client: SillClient) : View(cont
     private var scrollFactor = 1.0
     private var silent = false
     private var trackingId = -1
+    private val pinch = PadPinch(pinchTravel = 12.0 * density, scrollTravel = 10.0 * density)
+    /** The ids of the two fingers [pinch] watches. */
+    private var pairA = -1; private var pairB = -1
 
     /** Where a coast scrolls: the cursor where the scroll ended, whatever the pointer does after. */
     private var coastX = 0.5
@@ -103,10 +115,44 @@ class TrackpadView(context: Context, private val client: SillClient) : View(cont
 
     private fun moveBy(dx: Float, dy: Float) {
         catchUp()
-        cx = (cx + dx / width * 1.25).coerceIn(0.0, 1.0)
-        cy = (cy + dy / ySpan() * 1.25).coerceIn(0.0, 1.0)
+        // On a zoomed picture the pointer keeps its speed on screen: its step is undone by the zoom.
+        val scale = zoomState?.zoom?.scale?.coerceAtLeast(1.0) ?: 1.0
+        cx = (cx + dx / width * 1.25 / scale).coerceIn(0.0, 1.0)
+        cy = (cy + dy / ySpan() * 1.25 / scale).coerceIn(0.0, 1.0)
         client.pointer(PointerAction.MOVE, cx, cy, trackpad = true)
         seenReseeds = client.pointerReseeds
+        followPointer()
+    }
+
+    /** The pointer's place in the picture's pane at 1×, in the pane's pixels. */
+    private fun pointerInPane(): Pt? {
+        val r = pictureRect() ?: return null
+        return Pt(r.left + cx * r.width(), r.top + cy * r.height())
+    }
+
+    /** The zoomed picture moves to keep the pointer [followMargin] inside its pane's edges. */
+    private fun followPointer() {
+        val state = zoomState ?: return
+        val z = state.zoom
+        if (!z.isZoomed) return
+        val p = pointerInPane() ?: return
+        state.set(z.keepingInView(p, followMargin(z.paneW, z.paneH, density), z.paneW, z.paneH))
+    }
+
+    /** One step of a pinch on the pad: the picture zooms by `factor` about the pointer, where it shows. */
+    private fun pinchBy(factor: Double) {
+        val state = zoomState ?: return
+        catchUp()
+        val z = state.zoom
+        val p = pointerInPane() ?: return
+        val at = z.zoomed(p, z.paneW, z.paneH)
+        val next = z.pinch(factor, at, at, z.paneW, z.paneH)
+        state.set(next.keepingInView(p, followMargin(z.paneW, z.paneH, density), z.paneW, z.paneH))
+    }
+
+    private fun endPinch() {
+        if (pinch.kind == PadPinch.Kind.PINCH) zoomState?.let { it.set(it.zoom.settle()) }
+        pinch.end()
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -134,7 +180,12 @@ class TrackpadView(context: Context, private val client: SillClient) : View(cont
                 if (e.pointerCount >= 2) momentum.stop()
                 if (strokes.silent) {
                     if (twoFingerScroll) { client.scrollPhase(ScrollPhase.ENDED, cx, cy); twoFingerScroll = false }
+                    endPinch()
                     silent = true
+                }
+                if (e.pointerCount == 2 && zoomState != null && !twoFingerScroll && !silent) {
+                    pairA = e.getPointerId(0); pairB = e.getPointerId(1)
+                    pinch.begin(Pt(e.getX(0).toDouble(), e.getY(0).toDouble()), Pt(e.getX(1).toDouble(), e.getY(1).toDouble()))
                 }
                 val (mx, my) = centroid(e, -1); lastX = mx; lastY = my
             }
@@ -143,6 +194,19 @@ class TrackpadView(context: Context, private val client: SillClient) : View(cont
                 if (silent) return true
                 if (e.pointerCount >= 2) {
                     val (mx, my) = centroid(e, -1)
+                    if (pinch.kind == PadPinch.Kind.UNDECIDED || pinch.kind == PadPinch.Kind.PINCH) {
+                        val ia = e.findPointerIndex(pairA); val ib = e.findPointerIndex(pairB)
+                        if (ia >= 0 && ib >= 0) {
+                            val f = pinch.moved(Pt(e.getX(ia).toDouble(), e.getY(ia).toDouble()), Pt(e.getX(ib).toDouble(), e.getY(ib).toDouble()))
+                            if (pinch.kind == PadPinch.Kind.PINCH) {
+                                moved = true
+                                if (f != null) pinchBy(f)
+                                lastX = mx; lastY = my
+                                return true
+                            }
+                            if (pinch.kind == PadPinch.Kind.UNDECIDED) return true
+                        }
+                    }
                     if (!twoFingerScroll) {
                         if (hypot(mx - lastX, my - lastY) < tapSlop && !moved) return true
                         moved = true
@@ -171,6 +235,7 @@ class TrackpadView(context: Context, private val client: SillClient) : View(cont
                     client.gesture(name, fingers)
                 }
                 if (twoFingerScroll && e.pointerCount - 1 < 2) endScroll(coast = true)
+                if (e.getPointerId(i) == pairA || e.getPointerId(i) == pairB) endPinch()
                 val remaining = (0 until e.pointerCount).firstOrNull { it != i }
                 if (remaining != null) {
                     trackingId = e.getPointerId(remaining)
@@ -190,6 +255,7 @@ class TrackpadView(context: Context, private val client: SillClient) : View(cont
                     !moved && maxFingers == 2 -> click(PointerAction.RIGHT_DOWN, PointerAction.RIGHT_UP)
                 }
                 dragging = false; twoFingerScroll = false
+                endPinch()
                 velocity?.recycle(); velocity = null
             }
             MotionEvent.ACTION_CANCEL -> {
@@ -197,6 +263,7 @@ class TrackpadView(context: Context, private val client: SillClient) : View(cont
                 endDrag()
                 if (twoFingerScroll) endScroll(coast = false)
                 dragging = false; twoFingerScroll = false
+                endPinch()
                 velocity?.recycle(); velocity = null
             }
         }
